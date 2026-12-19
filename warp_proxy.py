@@ -426,13 +426,13 @@ class WarpProxy:
 
                 if transport == "http3":
                     cmd = [
-                        binary, "-c", config, "http-proxy",
+                        binary, "-c", config, "http-proxy", "--always-reconnect",
                         "-l", "--system-dns",
                         "-b", "127.0.0.1", "-p", str(port),
                     ]
                 else:
                     cmd = [
-                        binary, "-c", config, "http-proxy", "--http2",
+                        binary, "-c", config, "http-proxy", "--http2", "--always-reconnect",
                         "-l", "--system-dns",
                         "-b", "127.0.0.1", "-p", str(port),
                     ]

@@ -5,6 +5,7 @@
 """
 
 import os
+import re
 import html
 import time
 import uuid
@@ -80,6 +81,21 @@ def format_friendly_error(e: Exception, platform: str = "") -> str:
             "Сервер Instagram не предоставил доступ к потоку этого ролика (возможно, он удален или закрыт для прямого скачивания).\n\n"
             "💡 <i>Попробуй отправить ролик из TikTok или YouTube Shorts — они работают моментально!</i>"
         )
+    elif "confirm you’re not a bot" in err_text or "confirm you're not a bot" in err_text or "youtube_bot_detection" in err_text:
+        detail_line = ""
+        raw_err = str(e)
+        if "youtube_bot_detection:" in raw_err.lower():
+            reason = re.split(r"youtube_bot_detection:\s*", raw_err, maxsplit=1, flags=re.IGNORECASE)[-1]
+            reason = re.sub(r"https?://\S+", "<url>", reason)
+            reason = re.sub(r"\s+", " ", reason).strip()[:120]
+            if reason and reason.lower() != "none":
+                detail_line = f"\n\n⚠️ <code>{html.escape(reason)}</code>"
+        return (
+            "🤖 <b>YouTube временно ограничил прямое скачивание с облачного сервера.</b>\n\n"
+            "Попробуй отправить ролик ещё раз через пару секунд или отправить другое видео/Shorts.\n\n"
+            "<i>(Instagram Reels и ролики из TikTok работают мгновенно!)</i>"
+            f"{detail_line}"
+        )
     elif "private" in err_text or "login" in err_text or "401" in err_text or "403" in err_text:
         return (
             "🔒 <b>Это видео из закрытого (приватного) профиля.</b>\n\n"
@@ -91,12 +107,6 @@ def format_friendly_error(e: Exception, platform: str = "") -> str:
             "🔞 <b>Это видео имеет возрастное ограничение (18+) в Instagram.</b>\n\n"
             "Instagram закрыл доступ к этому ролику для гостей и требует подтверждения возраста.\n\n"
             "💡 <i>Администратор может задать <code>INSTAGRAM_SESSIONID</code> или команду <code>/cookies sessionid=...</code>!</i>"
-        )
-    elif "confirm you’re not a bot" in err_text or "confirm you're not a bot" in err_text or "youtube_bot_detection" in err_text:
-        return (
-            "🤖 <b>YouTube временно ограничил прямое скачивание с облачного сервера.</b>\n\n"
-            "Попробуй отправить ролик ещё раз через пару секунд или отправить другое видео/Shorts.\n\n"
-            "<i>(Instagram Reels и ролики из TikTok работают мгновенно!)</i>"
         )
     elif "file_too_large" in err_text or "too large" in err_text:
         return (
@@ -493,7 +503,8 @@ async def process_video_download(message: types.Message, url: str):
             video_input = FSInputFile(file_path)
             try:
                 if use_plain_caption:
-                    sent = await message.answer_video(
+                    sent = await a.bot.send_video(
+                        chat_id=message.chat.id,
                         video=video_input,
                         caption=f"🎬 {title_raw[:100]}\n✨ Скачано через @duo_play_date_bot",
                         reply_markup=None,
@@ -504,7 +515,8 @@ async def process_video_download(message: types.Message, url: str):
                         request_timeout=upload_timeout,
                     )
                 else:
-                    sent = await message.answer_video(
+                    sent = await a.bot.send_video(
+                        chat_id=message.chat.id,
                         video=video_input,
                         caption=caption,
                         reply_markup=None,

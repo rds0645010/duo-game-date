@@ -16,6 +16,7 @@ from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 
 import warp_proxy
+import youtube_service
 from downloader import detect_platform, download_video, FFMPEG_PATH, DOWNLOAD_DIR
 from . import app as _app
 from .admin import verify_telegram_init_data
@@ -418,7 +419,9 @@ async def handle_api_warp(request):
             await warp_proxy.warp.ensure_ready()
         except Exception as e:
             logging.warning(f"WARP check failed: {e}")
-    return web.json_response(warp_proxy.warp.status())
+    data = warp_proxy.warp.status()
+    data["youtube"] = youtube_service.get_last_diagnostic()
+    return web.json_response(data)
 
 
 def _extract_init_data(request, body_data: dict = None) -> str:

@@ -1,5 +1,6 @@
 import os
 import re
+import time
 import asyncio
 import logging
 from typing import Optional, Dict, Any, List
@@ -11,6 +12,39 @@ YOUTUBE_REGEX = re.compile(
     r'https?://(?:www\.|m\.|music\.)?'
     r'(?:youtube\.com/(?:watch\?[^\s#]*v=|shorts/|live/|embed/|v/)|youtu\.be/)[^\s]+'
 )
+
+_LAST_DIAG: Dict[str, Any] = {}
+
+
+def sanitize_yt_error(err: Any, max_len: int = 160) -> str:
+    """Очищает текст ошибки yt-dlp от ANSI, URL, video ID и возможных секретов."""
+    if err is None:
+        return ""
+    s = str(err)
+    s = re.sub(r'\x1b\[[0-9;]*m', '', s)
+    s = re.sub(r'https?://\S+', '<url>', s)
+    s = re.sub(r'(\[youtube\]\s+)[A-Za-z0-9_-]{11}\b', r'\1<id>', s)
+    s = re.sub(
+        r'(?i)\b(sessionid|cookie|cookies|token|proxy|authorization)(\s*[:=]\s*)([^\s,;]+)',
+        r'\1\2<redacted>',
+        s,
+    )
+    s = re.sub(r'\s+', ' ', s).strip()
+    return s[:max_len]
+
+
+def get_last_diagnostic() -> Dict[str, Any]:
+    """Возвращает санитизированную сводку последней попытки YouTube (без URL, ID и секретов)."""
+    return dict(_LAST_DIAG)
+
+
+def _record_diag(ok: bool, **fields: Any) -> None:
+    global _LAST_DIAG
+    diag: Dict[str, Any] = {"ok": bool(ok), "at": time.strftime("%Y-%m-%d %H:%M:%S")}
+    diag.update(fields)
+    if "attempts" in diag and isinstance(diag["attempts"], list):
+        diag["attempts"] = list(diag["attempts"])[-8:]
+    _LAST_DIAG = diag
 
 
 def extract_youtube_id(url: str) -> Optional[str]:
@@ -77,8 +111,20 @@ async def download_youtube(
     size_error = False
     is_unavailable_permanently = False
     visionos_args = {'youtube': {'player_client': ['visionos']}}
+    android_vr_args = {'youtube': {'player_client': ['android_vr']}}
+    anon_client_profiles = [
+        ("visionos", visionos_args),
+        ("android_vr", android_vr_args),
+        ("tv_web", {'youtube': {'player_client': ['tv_samsung', 'web_embedded', 'tv_simply']}}),
+    ]
+    cookie_profiles = [
+        ("default", None),
+        ("tv_web", {'youtube': {'player_client': ['tv_samsung', 'web_embedded']}}),
+    ]
+    attempts_log: List[str] = []
     attempted = set()
     warp_refreshed = False
+    warp_dead = False
     loop = asyncio.get_running_loop()
 
     async def _try_refresh_warp() -> Optional[str]:
@@ -165,66 +211,110 @@ async def download_youtube(
             )
         )
 
-    for height in heights:
-        for strategy_name, strategy_proxy in list(strategies):
-            key = (height, strategy_name)
-            if key in attempted:
-                continue
-            attempted.add(key)
-            try:
-                res, err_obj, too_big = await _attempt_download(
-                    height, strategy_name, strategy_proxy,
-                    use_cookies=False, extractor_args=visionos_args, audio_only=False,
-                )
-            except Exception as e:
-                if "file_too_large" in str(e).lower():
-                    size_error = True
-                    break
-                last_error = e
-                logger.warning(
-                    f"[YouTube] {strategy_name} {height}p failed for {clean_url}: {e}"
-                )
-                if strategy_name == "warp" and _is_warp_retryable(e):
-                    new_proxy = await _try_refresh_warp()
-                    if new_proxy:
-                        strategies = [
-                            ("warp", new_proxy) if sn == "warp" else (sn, sp)
-                            for sn, sp in strategies
-                        ]
-                        retry_key = ("warp_retry", height)
-                        if retry_key not in attempted:
-                            attempted.add(retry_key)
+    for strategy_name, strategy_proxy in list(strategies):
+        if strategy_name == "warp" and warp_dead:
+            continue
+        for client_name, ex_args in anon_client_profiles:
+            if strategy_name == "warp" and warp_dead:
+                break
+            if is_unavailable_permanently:
+                break
+            for height in heights:
+                key = (strategy_name, client_name, height)
+                if key in attempted:
+                    continue
+                attempted.add(key)
+                try:
+                    res, err_obj, too_big = await _attempt_download(
+                        height, strategy_name, strategy_proxy,
+                        use_cookies=False, extractor_args=ex_args, audio_only=False,
+                    )
+                except Exception as e:
+                    if "file_too_large" in str(e).lower():
+                        size_error = True
+                        continue
+                    if _is_permanent_error(e):
+                        last_error = e
+                        is_unavailable_permanently = True
+                        attempts_log.append(f"{strategy_name}/{client_name}: {sanitize_yt_error(e, 90)}")
+                        break
+                    last_error = e
+                    logger.warning(
+                        f"[YouTube] {strategy_name}/{client_name} {height}p failed for {clean_url}: {e}"
+                    )
+                    if strategy_name == "warp" and _is_warp_retryable(e) and not warp_refreshed:
+                        new_proxy = await _try_refresh_warp()
+                        if new_proxy:
+                            strategy_proxy = new_proxy
+                            strategies = [
+                                ("warp", new_proxy) if sn == "warp" else (sn, sp)
+                                for sn, sp in strategies
+                            ]
                             try:
                                 res, err_obj, too_big = await _attempt_download(
                                     height, "warp", new_proxy,
-                                    use_cookies=False, extractor_args=visionos_args, audio_only=False,
+                                    use_cookies=False, extractor_args=ex_args, audio_only=False,
                                 )
                                 if too_big:
                                     size_error = True
-                                elif err_obj:
+                                    continue
+                                if err_obj:
                                     last_error = err_obj
-                                elif res:
+                                    attempts_log.append(
+                                        f"warp-retry/{client_name}: {sanitize_yt_error(err_obj, 90)}"
+                                    )
+                                    break
+                                if res:
+                                    _record_diag(
+                                        True,
+                                        strategy="warp",
+                                        client=client_name,
+                                        cookies=False,
+                                        height=height,
+                                        attempts=attempts_log,
+                                    )
                                     return res
                             except Exception as re_e:
+                                if "file_too_large" in str(re_e).lower():
+                                    size_error = True
+                                    continue
                                 last_error = re_e
-                                logger.warning(
-                                    f"[YouTube] warp retry {height}p failed for {clean_url}: {re_e}"
+                                attempts_log.append(
+                                    f"warp-retry/{client_name}: {sanitize_yt_error(re_e, 90)}"
                                 )
-                    else:
-                        strategies = [(sn, sp) for sn, sp in strategies if sn != "warp"]
-                continue
+                                logger.warning(
+                                    f"[YouTube] warp retry {client_name} {height}p failed for {clean_url}: {re_e}"
+                                )
+                                if _is_permanent_error(re_e):
+                                    is_unavailable_permanently = True
+                                break
+                        else:
+                            warp_dead = True
+                            strategies = [(sn, sp) for sn, sp in strategies if sn != "warp"]
+                            attempts_log.append(
+                                f"warp/{client_name}: refresh_failed ({sanitize_yt_error(e, 70)})"
+                            )
+                            break
+                    attempts_log.append(f"{strategy_name}/{client_name}: {sanitize_yt_error(e, 90)}")
+                    break
 
-            if too_big:
-                size_error = True
-                break
-            if err_obj:
-                last_error = err_obj
-                continue
-            return res
-
-        # Прерываем цикл только если видео гарантированно недоступно (удалено или приватное)
-        if last_error and _is_permanent_error(last_error):
-            is_unavailable_permanently = True
+                if too_big:
+                    size_error = True
+                    continue
+                if err_obj:
+                    last_error = err_obj
+                    attempts_log.append(f"{strategy_name}/{client_name}: {sanitize_yt_error(err_obj, 90)}")
+                    break
+                _record_diag(
+                    True,
+                    strategy=strategy_name,
+                    client=client_name,
+                    cookies=False,
+                    height=height,
+                    attempts=attempts_log,
+                )
+                return res
+        if is_unavailable_permanently:
             break
 
     has_yt_cookies = False
@@ -246,44 +336,70 @@ async def download_youtube(
         cookie_strategies.append(("direct", ""))
 
     # Если анонимный WARP + direct не прошли (и ролик не удалён/приватный) —
-    # пробуем fallback с YouTube cookies (YTDLP_COOKIES / YOUTUBE_COOKIES) и стандартными клиентами yt-dlp.
+    # пробуем fallback с YouTube cookies (YTDLP_COOKIES / YOUTUBE_COOKIES) и клиентами yt-dlp.
     if has_yt_cookies and not size_error and not is_unavailable_permanently:
         logger.info(f"[YouTube] Анонимные попытки не прошли, пробую с cookies для {clean_url}...")
-        for height in heights:
-            for strategy_name, strategy_proxy in cookie_strategies:
-                try:
-                    res, err_obj, too_big = await _attempt_download(
-                        height, strategy_name, strategy_proxy,
-                        use_cookies=True, extractor_args=None, audio_only=False,
-                    )
-                except Exception as e:
-                    if "file_too_large" in str(e).lower():
-                        size_error = True
-                        break
-                    last_error = e
-                    logger.warning(
-                        f"[YouTube] {strategy_name} {height}p (cookies=True) failed for {clean_url}: {e}"
-                    )
-                    continue
-                if too_big:
-                    size_error = True
-                    break
-                if err_obj:
-                    last_error = err_obj
-                    continue
-                return res
-            if last_error and _is_permanent_error(last_error):
-                is_unavailable_permanently = True
+        for strategy_name, strategy_proxy in cookie_strategies:
+            if is_unavailable_permanently:
                 break
+            for client_name, ex_args in cookie_profiles:
+                if is_unavailable_permanently:
+                    break
+                for height in heights:
+                    try:
+                        res, err_obj, too_big = await _attempt_download(
+                            height, strategy_name, strategy_proxy,
+                            use_cookies=True, extractor_args=ex_args, audio_only=False,
+                        )
+                    except Exception as e:
+                        if "file_too_large" in str(e).lower():
+                            size_error = True
+                            continue
+                        if _is_permanent_error(e):
+                            last_error = e
+                            is_unavailable_permanently = True
+                            attempts_log.append(
+                                f"{strategy_name}/{client_name}(c): {sanitize_yt_error(e, 90)}"
+                            )
+                            break
+                        last_error = e
+                        attempts_log.append(
+                            f"{strategy_name}/{client_name}(c): {sanitize_yt_error(e, 90)}"
+                        )
+                        logger.warning(
+                            f"[YouTube] {strategy_name}/{client_name} {height}p (cookies=True) failed for {clean_url}: {e}"
+                        )
+                        break
+                    if too_big:
+                        size_error = True
+                        continue
+                    if err_obj:
+                        last_error = err_obj
+                        attempts_log.append(
+                            f"{strategy_name}/{client_name}(c): {sanitize_yt_error(err_obj, 90)}"
+                        )
+                        break
+                    _record_diag(
+                        True,
+                        strategy=strategy_name,
+                        client=client_name,
+                        cookies=True,
+                        height=height,
+                        attempts=attempts_log,
+                    )
+                    return res
 
     # Если видео даже в 360p превышает 50 МБ (длинный ролик на 1-2 часа) —
     # пробуем скачать чистую аудиодорожку (M4A/MP3), чтобы пользователь получил контент
     if size_error:
         logger.info(f"[YouTube] Видео превышает 50 МБ даже в 360p. Скачиваю аудиодорожку...")
-        audio_passes = [(strategies, False, visionos_args)]
+        audio_passes = [
+            (strategies, False, "visionos", visionos_args),
+            (strategies, False, "android_vr", android_vr_args),
+        ]
         if has_yt_cookies:
-            audio_passes.append((cookie_strategies, True, None))
-        for strat_list, use_c, ex_args in audio_passes:
+            audio_passes.append((cookie_strategies, True, "default", None))
+        for strat_list, use_c, client_name, ex_args in audio_passes:
             for strategy_name, strategy_proxy in strat_list:
                 try:
                     audio_res, err_obj, too_big = await _attempt_download(
@@ -291,12 +407,36 @@ async def download_youtube(
                         use_cookies=use_c, extractor_args=ex_args, audio_only=True,
                     )
                     if audio_res:
+                        _record_diag(
+                            True,
+                            strategy=strategy_name,
+                            client=client_name,
+                            cookies=use_c,
+                            height=360,
+                            audio_only=True,
+                            attempts=attempts_log,
+                        )
                         return audio_res
                     if err_obj:
                         last_error = err_obj
                 except Exception as a_err:
-                    logger.warning(f"[YouTube] Audio download failed ({strategy_name}, cookies={use_c}): {a_err}")
+                    logger.warning(f"[YouTube] Audio download failed ({strategy_name}/{client_name}, cookies={use_c}): {a_err}")
 
+    safe_detail = sanitize_yt_error(last_error, 160)
+    error_kind = (
+        "permanent"
+        if is_unavailable_permanently
+        else ("file_too_large" if size_error and last_error is None else "bot_or_blocked")
+    )
+    _record_diag(
+        False,
+        error_kind=error_kind,
+        error_detail=safe_detail,
+        attempts=attempts_log,
+        has_cookies=has_yt_cookies,
+    )
+    if is_unavailable_permanently and last_error:
+        raise last_error
     if size_error and last_error is None:
         raise Exception("file_too_large: видео и аудио больше 50 МБ (превышает лимит Telegram)")
-    raise Exception(f"youtube_bot_detection: {last_error}")
+    raise Exception(f"youtube_bot_detection: {safe_detail}")

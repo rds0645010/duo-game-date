@@ -264,7 +264,7 @@ bot = Bot(token=BOT_TOKEN, session=bot_session) if (BOT_TOKEN and BOT_TOKEN != "
 dp = Dispatcher()
 
 IS_ON_RENDER = bool(os.getenv("RENDER") or os.getenv("RENDER_SERVICE_ID") or os.getenv("RENDER_INSTANCE_ID"))
-RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip() or "https://duo-game-date-bot.onrender.com"
+RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip() or "https://duo-game-date.onrender.com"
 if not RENDER_EXTERNAL_URL.startswith(("http://", "https://")):
     RENDER_EXTERNAL_URL = f"https://{RENDER_EXTERNAL_URL}"
 RENDER_EXTERNAL_URL = RENDER_EXTERNAL_URL.rstrip("/")

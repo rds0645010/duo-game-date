@@ -653,6 +653,7 @@ def _download_ytdlp_sync(
         'quiet': True,
         'no_warnings': True,
         'noprogress': True,
+        'cachedir': False,
         'max_filesize': max_size_bytes,
         'geo_bypass': True,
         'nocheckcertificate': True,
@@ -663,10 +664,14 @@ def _download_ytdlp_sync(
         'buffersize': 1024 * 1024,
         'http_chunk_size': 5242880,
         'overwrites': True,
-        'http_headers': {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-            'Accept-Language': 'en-US,en;q=0.9',
-        },
+        'http_headers': (
+            {'Accept-Language': 'en-US,en;q=0.9'}
+            if plat == "youtube"
+            else {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+                'Accept-Language': 'en-US,en;q=0.9',
+            }
+        ),
     }
 
     if progress_callback and event_loop:
@@ -726,6 +731,7 @@ def _download_ytdlp_sync(
         js_runtimes['node'] = {}
     if js_runtimes:
         ydl_opts['js_runtimes'] = js_runtimes
+        ydl_opts['remote_components'] = ['ejs:github']
 
     if has_ffmpeg:
         ydl_opts['ffmpeg_location'] = FFMPEG_PATH
@@ -997,7 +1003,6 @@ async def extract_direct_video_info(url: str):
             'no_warnings': True,
             'skip_download': True,
             'http_headers': {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
                 'Accept-Language': 'en-US,en;q=0.9',
             },
             'extractor_args': {
