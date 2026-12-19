@@ -177,6 +177,9 @@ async def download_youtube(
                     use_cookies=False, extractor_args=visionos_args, audio_only=False,
                 )
             except Exception as e:
+                if "file_too_large" in str(e).lower():
+                    size_error = True
+                    break
                 last_error = e
                 logger.warning(
                     f"[YouTube] {strategy_name} {height}p failed for {clean_url}: {e}"
@@ -213,7 +216,7 @@ async def download_youtube(
 
             if too_big:
                 size_error = True
-                continue
+                break
             if err_obj:
                 last_error = err_obj
                 continue
@@ -254,6 +257,9 @@ async def download_youtube(
                         use_cookies=True, extractor_args=None, audio_only=False,
                     )
                 except Exception as e:
+                    if "file_too_large" in str(e).lower():
+                        size_error = True
+                        break
                     last_error = e
                     logger.warning(
                         f"[YouTube] {strategy_name} {height}p (cookies=True) failed for {clean_url}: {e}"
@@ -261,7 +267,7 @@ async def download_youtube(
                     continue
                 if too_big:
                     size_error = True
-                    continue
+                    break
                 if err_obj:
                     last_error = err_obj
                     continue

@@ -259,6 +259,12 @@ def is_valid_mp4_file(file_path: str, allow_audio: bool = True) -> bool:
     """
     if not file_path or not os.path.exists(file_path):
         return False
+    base_lower = os.path.basename(file_path).lower()
+    if not allow_audio:
+        if base_lower.endswith((".m4a", ".mp3", ".opus", ".ogg", ".aac", ".wav", ".flac")):
+            return False
+        if re.search(r'\.f\d+\.[a-z0-9]+$', base_lower):
+            return False
     size = os.path.getsize(file_path)
     if size < 16 * 1024:  # Меньше 16 КБ — гарантированно не видео
         return False
@@ -619,7 +625,13 @@ def _download_ytdlp_sync(
         if socket_timeout == 25:
             socket_timeout = 10
     elif has_ffmpeg:
+        max_mb = max(10, int(max_size_bytes / (1024 * 1024)) - 4)
         format_spec = (
+            f"bestvideo[height<={height_limit}][vcodec^=avc1][filesize<{max_mb}M]+bestaudio[ext=m4a]/"
+            f"bestvideo[height<={height_limit}][ext=mp4][vcodec^=avc1][filesize<{max_mb}M]+bestaudio[ext=m4a]/"
+            f"bestvideo[height<={height_limit}][ext=mp4][filesize<{max_mb}M]+bestaudio[ext=m4a]/"
+            f"bestvideo[height<={height_limit}][vcodec^=avc1][filesize_approx<{max_mb}M]+bestaudio[ext=m4a]/"
+            f"best[height<={height_limit}][ext=mp4][filesize<{max_mb}M]/"
             f"bestvideo[height<={height_limit}][vcodec^=avc1]+bestaudio[ext=m4a]/"
             f"bestvideo[height<={height_limit}][ext=mp4][vcodec^=avc1]+bestaudio[ext=m4a]/"
             f"bestvideo[height<={height_limit}][ext=mp4]+bestaudio[ext=m4a]/"
@@ -647,9 +659,9 @@ def _download_ytdlp_sync(
         'retries': 0 if (plat == "instagram" and not proxy) else 2,
         'fragment_retries': 2,
         'socket_timeout': socket_timeout,
-        'concurrent_fragment_downloads': 8,
+        'concurrent_fragment_downloads': 4,
         'buffersize': 1024 * 1024,
-        'http_chunk_size': 10485760,
+        'http_chunk_size': 5242880,
         'overwrites': True,
         'http_headers': {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
@@ -727,16 +739,15 @@ def _download_ytdlp_sync(
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=True)
 
-        # Ищем именно результат текущей попытки (prefix чистился выше).
-        candidates = [
-            f"{output_prefix}.{ext}"
-            for ext in ("mp4", "mkv", "webm", "m4a", "mp3", "opus", "aac")
-        ]
+        # Ищем именно итоговый файл текущей попытки (для видео — только склеенный, не .f140.m4a).
+        allowed_exts = ("m4a", "mp3", "opus", "aac", "mp4", "webm") if audio_only else ("mp4", "mkv", "webm")
+        candidates = [f"{output_prefix}.{ext}" for ext in allowed_exts]
         try:
             prefix_files = [
                 os.path.join(DOWNLOAD_DIR, name)
                 for name in os.listdir(DOWNLOAD_DIR)
                 if name.startswith(os.path.basename(output_prefix))
+                and (audio_only or (not re.search(r'\.f\d+\.[a-z0-9]+$', name.lower()) and not name.lower().endswith((".m4a", ".mp3", ".opus", ".aac", ".ogg"))))
             ]
             prefix_files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
         except OSError:
@@ -758,6 +769,8 @@ def _download_ytdlp_sync(
                     "file_path": cand,
                     "title": info.get("title", "Audio" if audio_only else "Video") if info else "Media",
                     "duration": info.get("duration", 0) if info else 0,
+                    "width": info.get("width", 0) if info else 0,
+                    "height": info.get("height", 0) if info else 0,
                     "author": (
                         (info.get("uploader") or info.get("channel") or "Creator")
                         if info else "Creator"
@@ -767,6 +780,11 @@ def _download_ytdlp_sync(
                     "music_info": music_inf,
                     "music": track_name,
                 }
+        # Если yt-dlp пропустил видеопоток из-за max_filesize и оставил только аудио-фрагмент
+        if not audio_only and info:
+            req_fmts = info.get("requested_formats") or []
+            if any((rf.get("filesize") or rf.get("filesize_approx") or 0) > max_size_bytes for rf in req_fmts):
+                raise Exception("file_too_large")
         raise Exception("Downloaded file not valid or not found on disk")
     except Exception:
         _cleanup_prefix(output_prefix)

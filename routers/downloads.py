@@ -481,23 +481,62 @@ async def process_video_download(message: types.Message, url: str):
             v_lines.append("<i>(ℹ️ Качество сжато до 360p, так как исходное видео превышало лимиты)</i>")
         caption = "\n\n".join(v_lines)
 
-        video_input = FSInputFile(file_path)
-        try:
-            sent = await message.answer_video(
-                video=video_input,
-                caption=caption,
-                reply_markup=None,
-                parse_mode="HTML",
-                supports_streaming=True,
-            )
-        except Exception as html_send_err:
-            logging.warning(f"HTML caption send error: {html_send_err}, sending plain caption...")
-            sent = await message.answer_video(
-                video=video_input,
-                caption=f"🎬 {title_raw[:100]}\n✨ Скачано через @duo_play_date_bot",
-                reply_markup=None,
-                supports_streaming=True,
-            )
+        upload_timeout = 60 if file_size <= 15 * 1024 * 1024 else 120
+        vid_duration = int(res.get("duration") or 0) or None
+        vid_width = int(res.get("width") or 0) or None
+        vid_height = int(res.get("height") or 0) or None
+
+        sent = None
+        use_plain_caption = False
+        last_send_err = None
+        for attempt in range(1, 3):
+            video_input = FSInputFile(file_path)
+            try:
+                if use_plain_caption:
+                    sent = await message.answer_video(
+                        video=video_input,
+                        caption=f"🎬 {title_raw[:100]}\n✨ Скачано через @duo_play_date_bot",
+                        reply_markup=None,
+                        duration=vid_duration,
+                        width=vid_width,
+                        height=vid_height,
+                        supports_streaming=True,
+                        request_timeout=upload_timeout,
+                    )
+                else:
+                    sent = await message.answer_video(
+                        video=video_input,
+                        caption=caption,
+                        reply_markup=None,
+                        parse_mode="HTML",
+                        duration=vid_duration,
+                        width=vid_width,
+                        height=vid_height,
+                        supports_streaming=True,
+                        request_timeout=upload_timeout,
+                    )
+                break
+            except Exception as send_err:
+                last_send_err = send_err
+                err_l = str(send_err).lower()
+                if hasattr(send_err, "retry_after"):
+                    wait_s = min(30.0, float(getattr(send_err, "retry_after")) + 0.5)
+                    logging.warning(f"Telegram RetryAfter on send_video ({wait_s}s), retrying...")
+                    await asyncio.sleep(wait_s)
+                    continue
+                if not use_plain_caption and ("can't parse entities" in err_l or "parse" in err_l):
+                    logging.warning(f"HTML caption send error: {send_err}, retrying with plain caption...")
+                    use_plain_caption = True
+                    continue
+                if attempt < 2:
+                    logging.warning(f"send_video attempt {attempt} failed ({send_err}), retrying once...")
+                    await a.safe_edit_status(
+                        status_msg,
+                        f"🎬 <b>Повторяю отправку видео ({file_size_mb} МБ)...</b>\n<code>[████████████] 100%</code>",
+                    )
+                    await asyncio.sleep(1.0)
+                    continue
+                raise last_send_err
 
         if sent and sent.video and sent.video.file_id:
             v_id = sent.video.file_id
@@ -517,10 +556,12 @@ async def process_video_download(message: types.Message, url: str):
         a.record_error("process_video_download", e, clean_url)
         logging.error(f"Download processing failed for {clean_url}: {e}", exc_info=True)
         msg = format_friendly_error(e, platform=target_platform)
-        if status_msg:
-            await a.safe_edit_status(status_msg, msg)
-        else:
-            await message.answer(msg, parse_mode="HTML")
+        edited = await a.safe_edit_status(status_msg, msg) if status_msg else False
+        if not edited:
+            try:
+                await message.answer(msg, parse_mode="HTML")
+            except Exception:
+                pass
     finally:
         if queue_acquired and not is_vip:
             sem.release()

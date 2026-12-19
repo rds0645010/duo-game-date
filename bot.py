@@ -386,6 +386,12 @@ async def upload_media_to_telegram(
         _add_candidate(owner_id, False)
         _add_candidate(fb_chat, False)
 
+    try:
+        f_sz = os.path.getsize(file_path)
+    except OSError:
+        f_sz = 0
+    up_timeout = 60 if f_sz <= 15 * 1024 * 1024 else 120
+
     for chat_id, keep_message in candidates:
         try:
             use_caption = caption_text if (keep_message and chat_id == target_user_id and should_save_in_pm) else None
@@ -403,6 +409,7 @@ async def upload_media_to_telegram(
                     caption=use_caption,
                     parse_mode=parse_mode,
                     disable_notification=True,
+                    request_timeout=up_timeout,
                 )
                 if sent and sent.audio:
                     f_id = sent.audio.file_id
@@ -413,6 +420,7 @@ async def upload_media_to_telegram(
                     caption=use_caption,
                     parse_mode=parse_mode,
                     disable_notification=True,
+                    request_timeout=up_timeout,
                 )
                 if sent and sent.photo:
                     f_id = sent.photo[-1].file_id
@@ -424,6 +432,7 @@ async def upload_media_to_telegram(
                     parse_mode=parse_mode,
                     supports_streaming=True,
                     disable_notification=True,
+                    request_timeout=up_timeout,
                 )
                 if sent and sent.video:
                     f_id = sent.video.file_id
@@ -452,18 +461,23 @@ async def safe_edit_status(
     text: str = "",
     inline_message_id: Optional[str] = None,
     reply_markup: Optional[InlineKeyboardMarkup] = None,
-):
+) -> bool:
     if not msg and not inline_message_id:
-        return
+        return False
     try:
         if inline_message_id:
             await bot.edit_message_text(
                 inline_message_id=inline_message_id, text=text, parse_mode="HTML", reply_markup=reply_markup,
             )
+            return True
         elif msg:
             await msg.edit_text(text, parse_mode="HTML", reply_markup=reply_markup)
+            return True
     except Exception as e:
+        if "message is not modified" in str(e).lower():
+            return True
         logging.debug(f"Status edit ignored: {e}")
+    return False
 
 
 def create_progress_reporter(
