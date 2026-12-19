@@ -10,10 +10,12 @@ Cloudflare, который YouTube не считает заблокирован�
 
 Как это работает
 ----------------
-usque — открытая реализация WARP по протоколу MASQUE. Режим
-`http-proxy --http2` ходит через обычный TCP/443, поэтому работает даже там,
-где UDP закрыт. Регистрация в WARP анонимная и выполняется автоматически:
-пользователю не нужно нигде регистрироваться и вставлять cookies.
+usque — открытая реализация WARP по протоколу MASQUE. По умолчанию бот
+пробует HTTP/3 (QUIC, без `--http2`), а если UDP/QUIC недоступен на хостинге —
+автоматически откатывается на `http-proxy --http2` (TCP/443). Режим можно
+принудительно задать через `WARP_TRANSPORT=http3` или `WARP_TRANSPORT=http2`.
+Регистрация в WARP анонимная и выполняется автоматически: пользователю не нужно
+нигде регистрироваться и вставлять cookies.
 
 Ресурсы
 -------
@@ -43,7 +45,7 @@ import zipfile
 logger = logging.getLogger(__name__)
 
 # ── Версия и контрольные суммы usque (open-source, MIT) ───────────────────────
-USQUE_VERSION = "4.2.1"
+USQUE_VERSION = "5.0.0"
 _RELEASE_URL = (
     f"https://github.com/Diniboy1123/usque/releases/download/v{USQUE_VERSION}"
 )
@@ -52,28 +54,29 @@ _RELEASE_URL = (
 _USQUE_ASSETS = {
     "linux_amd64": (
         f"usque_{USQUE_VERSION}_linux_amd64.zip",
-        "4117e20695078af9c11edecd1a826c009bbc7ea0b7f64458612b4198910bc313",
+        "5a59df1db181e4bb3b8f362534c033d5a547477656c231b6bea906b01ce7be72",
     ),
     "linux_arm64": (
         f"usque_{USQUE_VERSION}_linux_arm64.zip",
-        "c88b061c2a567f30813d7505637d1fb6fe7ec5898b5b61fd05122409fa5ad925",
+        "8139041c0eaf372c2dd5408c3be0bfee56b736d50aba4d03ef1856b135783531",
     ),
     "windows_amd64": (
         f"usque_{USQUE_VERSION}_windows_amd64.zip",
-        "f6f7f0a1a2bc9bcc15cf563ec1f892d00690a92c086b23ed3211b802209099e7",
+        "0d0f9d9083386a3e73922839d9ade8bcdd1347d12534a5b944e1850865484dd3",
     ),
     "darwin_amd64": (
         f"usque_{USQUE_VERSION}_darwin_amd64.zip",
-        "1eb41e34bf4cd0b81e06222ef844cea75eb56229a62fe29c07cf8e7bd253357d",
+        "c8e9e9aafdda82d3c38a1a18032dc59d47fcd520e280e88bd9aa599e34a495a9",
     ),
     "darwin_arm64": (
         f"usque_{USQUE_VERSION}_darwin_arm64.zip",
-        "762e2dc875669566207a3c776a53dc6bb50770da25f90e1ab69fbc53e91f8da1",
+        "839cf55b34e16ea3b5746c5a097b569f3f89302681cd1cf293e42d5928ec6fa0",
     ),
 }
 
 _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 _BIN_DIR = os.path.abspath(os.getenv("WARP_BIN_DIR") or os.path.join(_BASE_DIR, "bin"))
+_VERSION_MARKER = os.path.join(_BIN_DIR, ".usque_version")
 _DATA_DIR = os.path.abspath(
     os.path.expanduser(os.getenv("WARP_DATA_DIR") or os.path.join(_BASE_DIR, "warp_data"))
 )
@@ -176,16 +179,45 @@ def _download_binary() -> str:
     except OSError:
         pass
     os.replace(tmp_bin, dest)
+    try:
+        with open(_VERSION_MARKER, "w", encoding="utf-8") as vf:
+            vf.write(USQUE_VERSION)
+    except OSError:
+        pass
     logger.info("usque установлен: %s (%d КБ)", dest, os.path.getsize(dest) // 1024)
     return dest
 
 
 def ensure_binary_sync() -> str:
-    """Гарантирует наличие бинарника usque. Возвращает путь."""
+    """Гарантирует наличие бинарника usque нужной версии. Возвращает путь."""
     existing = find_binary()
+    env_bin = os.getenv("USQUE_BIN_PATH", "").strip()
     if existing and os.path.getsize(existing) > 1024 * 1024:
-        return existing
+        if env_bin:
+            return existing
+        try:
+            in_bin_dir = os.path.abspath(os.path.dirname(existing)) == _BIN_DIR
+        except Exception:
+            in_bin_dir = False
+        if not in_bin_dir:
+            return existing
+        try:
+            with open(_VERSION_MARKER, "r", encoding="utf-8") as vf:
+                if vf.read().strip() == USQUE_VERSION:
+                    return existing
+        except OSError:
+            pass
+        logger.info("Обновляю usque в %s до версии %s...", _BIN_DIR, USQUE_VERSION)
     return _download_binary()
+
+
+def _transport_candidates() -> list[str]:
+    mode = os.getenv("WARP_TRANSPORT", "auto").strip().lower()
+    if mode in ("http3", "quic"):
+        return ["http3"]
+    if mode in ("http2", "tcp"):
+        return ["http2"]
+    return ["http3", "http2"]
 
 
 def _config_is_valid(path: str) -> bool:
@@ -292,6 +324,7 @@ class WarpProxy:
         self._proc: asyncio.subprocess.Process | None = None
         self._port: int | None = None
         self._ready = False
+        self._transport: str | None = None
         self._egress_ip: str | None = None
         self._colo: str | None = None
         self._last_error = ""
@@ -320,6 +353,7 @@ class WarpProxy:
             "enabled": self.enabled,
             "supported": self.supported,
             "ready": bool(self._ready and self._is_running()),
+            "transport": self._transport,
             "proxy": self.proxy_url,
             "port": self._port,
             "pid": self._proc.pid if self._proc else None,
@@ -337,7 +371,7 @@ class WarpProxy:
         }
 
     # ── запуск / остановка ───────────────────────────────────────────────────
-    async def ensure_ready(self, timeout: float = 75.0) -> bool:
+    async def ensure_ready(self, timeout: float = 45.0) -> bool:
         """Поднимает WARP при первом обращении. Возвращает True, если прокси готов."""
         if not self.enabled or not self.supported:
             return False
@@ -381,46 +415,67 @@ class WarpProxy:
                 await self._kill()
 
             binary, config = await asyncio.to_thread(self._prepare_sync)
-            port = int(os.getenv("WARP_PROXY_PORT", "0") or 0) or _find_free_port()
             os.makedirs(_DATA_DIR, exist_ok=True)
-            try:
-                self._log_file = open(LOG_PATH, "wb", buffering=0)
-            except OSError:
-                self._log_file = None
+            last_err = ""
+            for transport in _transport_candidates():
+                port = int(os.getenv("WARP_PROXY_PORT", "0") or 0) or _find_free_port()
+                try:
+                    self._log_file = open(LOG_PATH, "wb", buffering=0)
+                except OSError:
+                    self._log_file = None
 
-            cmd = [
-                binary, "-c", config, "http-proxy", "--http2",
-                "-l", "--system-dns",
-                "-b", "127.0.0.1", "-p", str(port),
-            ]
-            logger.info("Запускаю WARP-прокси: порт %s", port)
-            self._proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=self._log_file or asyncio.subprocess.DEVNULL,
-                stderr=self._log_file or asyncio.subprocess.DEVNULL,
-                start_new_session=(os.name != "nt"),
-            )
-            self._port = port
+                if transport == "http3":
+                    cmd = [
+                        binary, "-c", config, "http-proxy",
+                        "-l", "--system-dns",
+                        "-b", "127.0.0.1", "-p", str(port),
+                    ]
+                else:
+                    cmd = [
+                        binary, "-c", config, "http-proxy", "--http2",
+                        "-l", "--system-dns",
+                        "-b", "127.0.0.1", "-p", str(port),
+                    ]
 
-            if not await self._port_open(port, 20.0):
-                raise RuntimeError(self._startup_error("WARP-прокси не открыл порт"))
+                logger.info("Запускаю WARP-прокси (%s): порт %s", transport, port)
+                self._proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=self._log_file or asyncio.subprocess.DEVNULL,
+                    stderr=self._log_file or asyncio.subprocess.DEVNULL,
+                    start_new_session=(os.name != "nt"),
+                )
+                self._port = port
 
-            # Первый запрос через прокси заодно поднимает MASQUE-туннель.
-            if not await self._check_egress():
-                await asyncio.sleep(2.0)
-                if not await self._check_egress():
-                    raise RuntimeError(self._startup_error("WARP не подтвердил warp=on"))
+                if not await self._port_open(port, 10.0):
+                    last_err = self._startup_error(f"WARP-прокси ({transport}) не открыл порт")
+                    logger.warning(last_err)
+                    await self._kill()
+                    continue
 
-            self._ready = True
-            self._started_at = time.time()
-            self._next_retry_at = 0.0
-            logger.info(
-                "✅ WARP готов: %s, IP %s (%s), RAM ~%s МБ",
-                self.proxy_url, self._egress_ip, self._colo,
-                _read_rss_mb(self._proc.pid) if self._proc else "?",
-            )
-            return True
+                # Первый запрос через прокси заодно поднимает MASQUE-туннель.
+                ok = await self._check_egress(timeout_sec=10.0 if transport == "http3" else 8.0)
+                if not ok and transport == "http3":
+                    await asyncio.sleep(1.5)
+                    ok = await self._check_egress(timeout_sec=8.0)
+
+                if ok:
+                    self._ready = True
+                    self._transport = transport
+                    self._started_at = time.time()
+                    self._next_retry_at = 0.0
+                    logger.info(
+                        "✅ WARP готов (%s): %s, IP %s (%s), RAM ~%s МБ",
+                        transport, self.proxy_url, self._egress_ip, self._colo,
+                        _read_rss_mb(self._proc.pid) if self._proc else "?",
+                    )
+                    return True
+
+                last_err = self._startup_error(f"WARP ({transport}) не подтвердил warp=on")
+                logger.warning(last_err)
+                await self._kill()
+
+            raise RuntimeError(last_err or "WARP не подтвердил warp=on")
 
     def _prepare_sync(self) -> tuple[str, str]:
         binary = ensure_binary_sync()
@@ -456,7 +511,7 @@ class WarpProxy:
                 await asyncio.sleep(0.25)
         return False
 
-    async def _check_egress(self) -> bool:
+    async def _check_egress(self, timeout_sec: float = 10.0) -> bool:
         import aiohttp
 
         # Важно: на этапе проверки self._ready ещё False, поэтому нельзя
@@ -469,7 +524,7 @@ class WarpProxy:
                 async with session.get(
                     _WARP_TRACE_URL,
                     proxy=proxy,
-                    timeout=aiohttp.ClientTimeout(total=25),
+                    timeout=aiohttp.ClientTimeout(total=timeout_sec),
                     headers={"User-Agent": "duo-bot/1.0"},
                 ) as resp:
                     text = await resp.text()
@@ -498,6 +553,7 @@ class WarpProxy:
 
     async def _kill(self) -> None:
         self._ready = False
+        self._transport = None
         self._port = None
         proc, self._proc = self._proc, None
         if proc is not None and proc.returncode is None:
@@ -522,6 +578,7 @@ class WarpProxy:
         proc = self._proc
         self._proc = None
         self._ready = False
+        self._transport = None
         if proc is not None and proc.returncode is None:
             try:
                 proc.terminate()

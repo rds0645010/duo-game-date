@@ -264,3 +264,16 @@ flowchart TD
    - `routers/slideshow.py:preupload_slideshow_file_ids` теперь запускается только при наличии `STORAGE_CHANNEL_ID` и всегда с `force_ephemeral=True`.
    - В `bot.py:upload_media_to_telegram` при выключенном архиве в ЛС первым используется `STORAGE_CHANNEL_ID`, а при его отсутствии сообщение в ЛС удаляется немедленно (`await _delete_message_reliably` с повтором при `RetryAfter`) ещё до возврата `file_id`.
    - Исправлен `DEFAULT 1` для `inline_caption` в `db.py`, чтобы переключение `save_inline_to_pm` не сбрасывало подписи.
+
+---
+
+## Фаза 4 — Исправление YouTube Shorts от 19.12.2026 (`YT-2`)
+
+1. **`warp_proxy.py` (обновление `usque` до `5.0.0` и переход на HTTP/3 QUIC):**
+   - HTTP/2 MASQUE-эндпоинт `162.159.198.2:443` перестал принимать подключения (`x509: different public key` / `400` / `Bad Gateway`), из-за чего WARP не поднимался и YouTube сразу бил в защиту от ботов.
+   - Обновлён `usque` с `4.2.1` до `5.0.0` (с проверкой SHA256 и маркером версии `.usque_version`).
+   - Включён режим `WARP_TRANSPORT=auto`: сначала **HTTP/3 (QUIC, без `--http2`)**, при недоступности UDP — быстрый откат на `--http2`.
+2. **`youtube_service.py` (автообновление WARP внутри одной попытки + fallback на `YTDLP_COOKIES`):**
+   - Исправлен баг «работает только со 2-го нажатия»: после `mark_unhealthy()` следующие качества в том же цикле больше не стучатся в мёртвый порт WARP — прокси пересоздаётся и тут же повторяет текущее качество, а если поднять не удалось, удаляется из `strategies`.
+   - Добавлен fallback на `YTDLP_COOKIES` / `YOUTUBE_COOKIES` (`use_cookies=True, extractor_args=None`), если анонимные попытки не прошли.
+3. **`requirements.txt`:** поднята минимальная версия `yt-dlp>=2026.12.12`.
