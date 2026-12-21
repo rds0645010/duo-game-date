@@ -22,6 +22,7 @@ from downloader import (
     detect_content_info,
     extract_url,
     extract_all_media_urls,
+    inspect_url_safety,
     download_video,
     is_valid_mp4_file,
 )
@@ -622,6 +623,15 @@ async def process_video_download(message: types.Message, url: str):
             duration_ms=int((time.monotonic() - t_start) * 1000),
             error_code=str(e)[:80],
         )
+        telemetry.record_problem_event(
+            level="ERROR",
+            category="download",
+            user_id=user_id,
+            platform=target_platform,
+            url=clean_url,
+            message=str(e)[:400],
+            logger_name="downloads",
+        )
         logging.error(f"Download processing failed for {clean_url}: {e}", exc_info=True)
         msg = format_friendly_error(e, platform=target_platform)
         edited = await a.safe_edit_status(status_msg, msg) if status_msg else False
@@ -666,6 +676,19 @@ async def handle_text_messages(message: types.Message):
 
     if media_urls:
         url = media_urls[0]
+        bad_reason = inspect_url_safety(raw_text, url)
+        if bad_reason:
+            telemetry.record_problem_event(
+                level="SECURITY",
+                category="security",
+                user_id=user_id,
+                platform=detect_platform(url) or "unknown",
+                url=raw_text[:240],
+                message=f"Заблокирована подозрительная ссылка ({bad_reason})",
+                logger_name="security",
+            )
+            await message.answer("🛡 Ссылка отклонена системой безопасности.")
+            return
         clean_u = url.split("?")[0].strip().rstrip("/")
 
         user_links = _user_recent_links.setdefault(user_id, {})
@@ -690,6 +713,19 @@ async def handle_text_messages(message: types.Message):
             await process_video_download(message, url)
         finally:
             _user_active_downloads[user_id] = max(0, _user_active_downloads.get(user_id, 0) - 1)
+        return
+
+    raw_bad = inspect_url_safety(raw_text, None)
+    if raw_bad:
+        telemetry.record_problem_event(
+            level="SECURITY",
+            category="security",
+            user_id=user_id,
+            platform="raw_text",
+            url=raw_text[:240],
+            message=f"Подозрительный ввод в чате ({raw_bad})",
+            logger_name="security",
+        )
         return
 
     if now - _user_last_download_ts.get(user_id, 0) < 900:

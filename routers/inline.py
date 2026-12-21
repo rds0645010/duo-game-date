@@ -34,6 +34,7 @@ from downloader import (
     detect_platform,
     detect_content_info,
     extract_url,
+    inspect_url_safety,
     download_video,
     is_valid_mp4_file,
 )
@@ -117,6 +118,33 @@ async def inline_query_handler(inline_query: InlineQuery):
 
     clean_url = extract_url(query)
     platform = detect_platform(clean_url) if clean_url else None
+
+    bad_reason = inspect_url_safety(query, clean_url)
+    if bad_reason:
+        telemetry.record_problem_event(
+            level="SECURITY",
+            category="security",
+            user_id=user_id,
+            platform=platform or "inline_raw",
+            url=query[:240],
+            message=f"Заблокирован подозрительный inline-запрос ({bad_reason})",
+            logger_name="security",
+        )
+        await inline_query.answer(
+            results=[
+                InlineQueryResultArticle(
+                    id="hint_blocked",
+                    title="🛡 Ссылка отклонена",
+                    description="Обнаружены некорректные символы или слишком длинный URL",
+                    input_message_content=InputTextMessageContent(
+                        message_text="🛡 Ссылка отклонена системой безопасности."
+                    ),
+                )
+            ],
+            cache_time=5,
+            is_personal=True,
+        )
+        return
 
     if not platform or not clean_url:
         results = [
@@ -476,6 +504,15 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
                     status="error",
                     duration_ms=int((time.monotonic() - t_start) * 1000),
                     error_code=str(e)[:80],
+                )
+                telemetry.record_problem_event(
+                    level="ERROR",
+                    category="download",
+                    user_id=user_id,
+                    platform=tp_err or target_platform,
+                    url=url,
+                    message=str(e)[:400],
+                    logger_name="inline",
                 )
                 err_text = a.format_friendly_error(e, platform=tp_err)
                 retry_kb = InlineKeyboardMarkup(

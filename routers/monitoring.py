@@ -156,20 +156,52 @@ def render_admin_overview_text(days: int = 1, notice: str = "") -> str:
     )
 
 
-def render_admin_logs_text() -> str:
-    logs = telemetry.get_recent_logs(level="WARNING", limit=10)
-    title = "⚠️ <b>Последние WARNING / ERROR</b>"
+def render_admin_logs_text(source: str = "db", level: str = "WARNING") -> str:
+    a = _app()
+    src = "db" if source == "db" else "live"
+    lvl = (level or "WARNING").upper()
+
+    if src == "db":
+        logs = db.get_server_logs(level=lvl, limit=10, db_path=a.DB_PATH)
+        if lvl == "SECURITY":
+            title = "🛡 <b>Сохранённые срабатывания защиты (БД)</b>"
+        else:
+            title = "🗄 <b>Сохранённые WARNING / ERROR / SECURITY (БД)</b>"
+        if not logs and lvl != "SECURITY":
+            live_fallback = telemetry.get_recent_logs(level="WARNING", limit=10)
+            if live_fallback:
+                logs = live_fallback
+                title = "⚠️ <b>Последние WARNING / ERROR (живой буфер)</b>"
+    else:
+        logs = telemetry.get_recent_logs(level=lvl, limit=10)
+        title = "🖥 <b>Живые логи сервера (RAM)</b>"
+
     if not logs:
-        logs = telemetry.get_recent_logs(level="ALL", limit=10)
-        title = "📋 <b>Последние события лога (ошибок нет)</b>"
-    if not logs:
-        return f"{title}\n\n<i>Буфер логов пока пуст.</i>"
+        return f"{title}\n\n<i>Записей по этому фильтру пока нет.</i>"
 
     lines = [title, "━━━━━━━━━━━━━━━━━━━"]
     for item in logs:
-        lvl_icon = "🔴" if item["level"] in ("ERROR", "CRITICAL") else ("🟡" if item["level"] == "WARNING" else "⚪")
-        msg_esc = html.escape(item["msg"][:180])
-        lines.append(f"{lvl_icon} <code>{item['time']}</code> {msg_esc}")
+        lv = item.get("level", "INFO")
+        if lv in ("ERROR", "CRITICAL"):
+            lvl_icon = "🔴"
+        elif lv == "SECURITY":
+            lvl_icon = "🛡"
+        elif lv == "WARNING":
+            lvl_icon = "🟡"
+        else:
+            lvl_icon = "⚪"
+        uid = item.get("user_id") or 0
+        plat = item.get("platform") or ""
+        meta = []
+        if uid:
+            meta.append(f"u:{uid}")
+        if plat:
+            meta.append(plat)
+        meta_s = f" <i>({' '.join(meta)})</i>" if meta else ""
+        msg_esc = html.escape(str(item.get("msg") or "")[:160])
+        u_snip = str(item.get("url") or "")
+        url_line = f"\n  ↳ <code>{html.escape(u_snip[:110])}</code>" if u_snip else ""
+        lines.append(f"{lvl_icon} <code>{html.escape(str(item.get('time') or ''))}</code>{meta_s} {msg_esc}{url_line}")
     return "\n".join(lines)
 
 
@@ -210,13 +242,30 @@ async def handle_admin_callback(callback: types.CallbackQuery):
         await callback.answer()
         text = render_admin_overview_text(days=days)
         kb = build_admin_keyboard(days)
-    elif data == "adm:logs":
+    elif data == "adm:logs" or data.startswith("adm:logs:"):
+        parts = data.split(":")
+        src = parts[2] if len(parts) > 2 and parts[2] in ("db", "live") else "db"
+        lvl = parts[3] if len(parts) > 3 and parts[3] in ("ALL", "WARNING", "ERROR", "SECURITY") else "WARNING"
         await callback.answer()
-        text = render_admin_logs_text()
+        text = render_admin_logs_text(source=src, level=lvl)
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
                 [
-                    InlineKeyboardButton(text="🔄 Обновить логи", callback_data="adm:logs"),
+                    InlineKeyboardButton(
+                        text="• Архив БД •" if (src == "db" and lvl != "SECURITY") else "Архив БД",
+                        callback_data="adm:logs:db:WARNING",
+                    ),
+                    InlineKeyboardButton(
+                        text="• Защита •" if (src == "db" and lvl == "SECURITY") else "Защита",
+                        callback_data="adm:logs:db:SECURITY",
+                    ),
+                    InlineKeyboardButton(
+                        text="• Живые •" if src == "live" else "Живые",
+                        callback_data="adm:logs:live:ALL",
+                    ),
+                ],
+                [
+                    InlineKeyboardButton(text="🔄 Обновить", callback_data=f"adm:logs:{src}:{lvl}"),
                     InlineKeyboardButton(text="⬅️ Назад", callback_data="adm:home"),
                 ],
                 [
@@ -384,14 +433,22 @@ async def handle_admin_timeseries(request: web.Request) -> web.Response:
 async def handle_admin_logs(request: web.Request) -> web.Response:
     if not authorize_admin_request(request):
         return web.json_response({"error": "forbidden"}, status=403)
+    a = _app()
+    source = request.query.get("source", "live").strip().lower()
+    if source not in ("live", "db"):
+        source = "live"
     level = request.query.get("level", "ALL").strip().upper()
+    category = request.query.get("category", "").strip().lower()
     q = request.query.get("q", "").strip()
     try:
         limit = int(request.query.get("limit", "120"))
     except ValueError:
         limit = 120
-    logs = telemetry.get_recent_logs(level=level, search=q, limit=limit)
-    return web.json_response({"logs": logs, "total": len(logs)})
+    if source == "db":
+        logs = db.get_server_logs(level=level, search=q, category=category, limit=limit, db_path=a.DB_PATH)
+    else:
+        logs = telemetry.get_recent_logs(level=level, search=q, limit=limit)
+    return web.json_response({"logs": logs, "total": len(logs), "source": source})
 
 
 async def handle_admin_action(request: web.Request) -> web.Response:

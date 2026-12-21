@@ -526,6 +526,7 @@
     .log-lvl { font-weight: 700; margin-right: 6px; }
     .log-lvl.INFO { color: var(--cache); }
     .log-lvl.WARNING { color: var(--warn); }
+    .log-lvl.SECURITY { color: var(--accent); }
     .log-lvl.ERROR, .log-lvl.CRITICAL { color: var(--err); }
 
     input.search-input {
@@ -785,12 +786,17 @@
 
       <section class="card" aria-labelledby="logs-title">
         <div class="card-head">
-          <h2 id="logs-title" class="card-title">🖥 Живые логи сервера</h2>
+          <h2 id="logs-title" class="card-title">🖥 Логи сервера и защита</h2>
           <div class="controls">
+            <div class="pills" id="log-source-pills" role="group" aria-label="Источник логов">
+              <button type="button" class="btn active" data-src="live">Живые</button>
+              <button type="button" class="btn" data-src="db">Архив БД</button>
+            </div>
             <div class="pills" id="log-level-pills" role="group" aria-label="Фильтр уровня логов">
               <button type="button" class="btn active" data-lvl="ALL">ALL</button>
               <button type="button" class="btn" data-lvl="INFO">INFO</button>
               <button type="button" class="btn" data-lvl="WARNING">WARN</button>
+              <button type="button" class="btn" data-lvl="SECURITY">SEC</button>
               <button type="button" class="btn" data-lvl="ERROR">ERR</button>
             </div>
             <label for="log-search" class="sr-only">Поиск по логам</label>
@@ -809,6 +815,7 @@
       const state = {
         kpiPeriod: "1d",
         tsPeriod: "30d",
+        logSource: "live",
         logLevel: "ALL",
         logSearch: "",
         autoRefresh: true,
@@ -1155,7 +1162,13 @@
           const row = makeEl("div", "log-row");
           row.appendChild(makeEl("span", "log-ts", item.time || ""));
           row.appendChild(makeEl("span", "log-lvl " + (item.level || "INFO"), item.level || "INFO"));
-          row.appendChild(makeEl("span", "", "[" + (item.logger || "") + "] " + (item.msg || "")));
+          const metaParts = [];
+          if (item.logger) metaParts.push(item.logger);
+          if (item.user_id) metaParts.push("u:" + item.user_id);
+          if (item.platform) metaParts.push(item.platform);
+          const prefix = metaParts.length ? "[" + metaParts.join(" · ") + "] " : "";
+          const lineText = prefix + (item.msg || "") + (item.url ? " | url=" + item.url : "");
+          row.appendChild(makeEl("span", "", lineText));
           box.appendChild(row);
         });
       }
@@ -1179,7 +1192,7 @@
           const [ovResp, tsResp, lgResp] = await Promise.all([
             apiFetch("/api/admin/overview"),
             apiFetch("/api/admin/timeseries?period=" + encodeURIComponent(state.tsPeriod)),
-            apiFetch("/api/admin/logs?level=" + encodeURIComponent(state.logLevel) + "&q=" + encodeURIComponent(state.logSearch) + "&limit=120")
+            apiFetch("/api/admin/logs?source=" + encodeURIComponent(state.logSource) + "&level=" + encodeURIComponent(state.logLevel) + "&q=" + encodeURIComponent(state.logSearch) + "&limit=120")
           ]);
           const [ov, ts, lg] = await Promise.all([ovResp.json(), tsResp.json(), lgResp.json()]);
           showDashboard();
@@ -1205,7 +1218,7 @@
 
       async function refreshLogs() {
         try {
-          const resp = await apiFetch("/api/admin/logs?level=" + encodeURIComponent(state.logLevel) + "&q=" + encodeURIComponent(state.logSearch) + "&limit=120");
+          const resp = await apiFetch("/api/admin/logs?source=" + encodeURIComponent(state.logSource) + "&level=" + encodeURIComponent(state.logLevel) + "&q=" + encodeURIComponent(state.logSearch) + "&limit=120");
           const data = await resp.json();
           renderLogs(data.logs || []);
         } catch (_) {}
@@ -1304,6 +1317,18 @@
           state.tsPeriod = btn.getAttribute("data-ts");
           setActivePill("ts-period-pills", "data-ts", state.tsPeriod);
           refreshTimeseries();
+        });
+
+        el("log-source-pills").addEventListener("click", (e) => {
+          const btn = e.target.closest("button[data-src]");
+          if (!btn) return;
+          state.logSource = btn.getAttribute("data-src");
+          setActivePill("log-source-pills", "data-src", state.logSource);
+          if (state.logSource === "db" && state.logLevel === "INFO") {
+            state.logLevel = "WARNING";
+            setActivePill("log-level-pills", "data-lvl", state.logLevel);
+          }
+          refreshLogs();
         });
 
         el("log-level-pills").addEventListener("click", (e) => {

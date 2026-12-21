@@ -30,6 +30,12 @@ _ACTIVE_DOWNLOADS = 0
 _LAST_HEAVY_OP = ""
 _PENDING_WRITES = 0
 _MAX_PENDING_WRITES = 25
+_PENDING_LOG_WRITES = 0
+_MAX_PENDING_LOG_WRITES = 20
+_LOG_PERSIST_LEVELS = {"WARNING", "ERROR", "CRITICAL", "SECURITY"}
+_SKIP_PERSIST_LOGGERS = ("db", "psycopg", "telemetry")
+_LOG_DEDUP_CACHE: Dict[tuple, float] = {}
+_LOG_DEDUP_WINDOW_SEC = 10.0
 _LAST_ALERT_TS = 0.0
 _ALERT_COOLDOWN_SEC = 15 * 60
 
@@ -68,7 +74,7 @@ def redact_sensitive(text: str) -> str:
 
 
 class RingBufferLogHandler(logging.Handler):
-    """Хранит последние N строк логов в памяти (<150 КБ) для админ-панели и дашборда."""
+    """Хранит последние N строк логов в памяти (<150 КБ) и пишет WARN/ERROR в БД."""
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
@@ -77,15 +83,155 @@ class RingBufferLogHandler(logging.Handler):
             if len(msg) > 400:
                 msg = msg[:400] + "..."
             now = record.created or time.time()
+            lvl = str(record.levelname or "INFO").upper()
+            l_name = str(record.name or "root")[:32]
             _LOG_BUFFER.append({
                 "ts": round(float(now), 2),
                 "time": time.strftime("%H:%M:%S", time.localtime(now)),
-                "level": record.levelname,
-                "logger": str(record.name or "root")[:32],
+                "level": lvl,
+                "logger": l_name,
                 "msg": msg,
             })
+            if lvl in _LOG_PERSIST_LEVELS and not l_name.startswith(_SKIP_PERSIST_LOGGERS):
+                _schedule_log_persist(
+                    level=lvl,
+                    message=msg,
+                    category="app",
+                    logger_name=l_name,
+                    ts=float(now),
+                )
         except Exception:
             pass
+
+
+def _sanitize_url_snippet(url: str, max_len: int = 240) -> str:
+    if not url:
+        return ""
+    s = redact_sensitive(str(url))
+    s = re.sub(r"[\x00-\x1f\x7f]+", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s[:max_len]
+
+
+def _should_persist_dedup(level: str, logger_name: str, message: str) -> bool:
+    now = time.monotonic()
+    if len(_LOG_DEDUP_CACHE) > 200:
+        stale = [k for k, t in _LOG_DEDUP_CACHE.items() if now - t > _LOG_DEDUP_WINDOW_SEC * 2]
+        for k in stale:
+            _LOG_DEDUP_CACHE.pop(k, None)
+    key = (level, logger_name[:24], message[:120])
+    last = _LOG_DEDUP_CACHE.get(key)
+    if last is not None and (now - last) < _LOG_DEDUP_WINDOW_SEC:
+        return False
+    _LOG_DEDUP_CACHE[key] = now
+    return True
+
+
+async def _write_log_bg(kwargs: Dict[str, Any]) -> None:
+    global _PENDING_LOG_WRITES
+    try:
+        import db
+        await db.run_db(db.insert_server_log, **kwargs)
+    except Exception:
+        pass
+    finally:
+        _PENDING_LOG_WRITES = max(0, _PENDING_LOG_WRITES - 1)
+
+
+def _schedule_log_persist(
+    *,
+    level: str,
+    message: str,
+    category: str = "app",
+    logger_name: str = "",
+    user_id: int = 0,
+    platform: str = "",
+    url_snippet: str = "",
+    ts: Optional[float] = None,
+    bypass_dedup: bool = False,
+) -> bool:
+    global _PENDING_LOG_WRITES
+    if _PENDING_LOG_WRITES >= _MAX_PENDING_LOG_WRITES:
+        return False
+    lvl = str(level or "WARNING").upper()
+    if lvl == "WARN":
+        lvl = "WARNING"
+    if not bypass_dedup and not _should_persist_dedup(lvl, logger_name, message):
+        return False
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    kwargs = {
+        "level": lvl,
+        "message": redact_sensitive(message)[:500],
+        "category": str(category or "app")[:24].lower(),
+        "logger_name": str(logger_name or "")[:40],
+        "user_id": int(user_id or 0),
+        "platform": str(platform or "")[:24].lower(),
+        "url_snippet": _sanitize_url_snippet(url_snippet),
+        "ts": float(ts if ts is not None else time.time()),
+    }
+    _PENDING_LOG_WRITES += 1
+    try:
+        loop.create_task(_write_log_bg(kwargs))
+        return True
+    except Exception:
+        _PENDING_LOG_WRITES = max(0, _PENDING_LOG_WRITES - 1)
+        return False
+
+
+def record_problem_event(
+    *,
+    level: str = "ERROR",
+    category: str = "download",
+    user_id: int = 0,
+    platform: str = "",
+    url: str = "",
+    message: str = "",
+    logger_name: str = "security",
+) -> None:
+    """
+    Добавляет проблемную ссылку / попытку атаки / сбой в живой буфер И в постоянную таблицу server_logs.
+    """
+    now = time.time()
+    lvl = str(level or "ERROR").upper()
+    if lvl == "WARN":
+        lvl = "WARNING"
+    msg_clean = redact_sensitive(message or "")[:400]
+    u_clean = _sanitize_url_snippet(url)
+    display_msg = f"{msg_clean} | url={u_clean}" if u_clean else msg_clean
+    _LOG_BUFFER.append({
+        "ts": round(now, 2),
+        "time": time.strftime("%H:%M:%S", time.localtime(now)),
+        "level": lvl,
+        "category": str(category or "download")[:24].lower(),
+        "logger": str(logger_name or category)[:32],
+        "user_id": int(user_id or 0),
+        "platform": str(platform or "")[:24].lower(),
+        "msg": display_msg[:400],
+        "url": u_clean,
+    })
+    _schedule_log_persist(
+        level=lvl,
+        message=msg_clean,
+        category=category,
+        logger_name=logger_name,
+        user_id=user_id,
+        platform=platform,
+        url_snippet=u_clean,
+        ts=now,
+        bypass_dedup=(lvl == "SECURITY"),
+    )
+    if lvl == "SECURITY":
+        emit_event(
+            "security",
+            user_id=user_id,
+            platform=platform or "security",
+            mode="guard",
+            status="blocked",
+            error_code=sanitize_error_code(msg_clean),
+        )
 
 
 def install_log_handler() -> None:
@@ -108,12 +254,16 @@ def get_recent_logs(level: str = "ALL", search: str = "", limit: int = 120) -> L
     lvl = (level or "ALL").strip().upper()
     q = (search or "").strip().lower()
     lim = max(1, min(300, int(limit or 120)))
-    level_rank = {"DEBUG": 10, "INFO": 20, "WARNING": 30, "WARN": 30, "ERROR": 40, "CRITICAL": 50}
+    level_rank = {"DEBUG": 10, "INFO": 20, "WARNING": 30, "WARN": 30, "SECURITY": 35, "ERROR": 40, "CRITICAL": 50}
     min_rank = level_rank.get(lvl, 0) if lvl != "ALL" else 0
 
     out: List[Dict[str, Any]] = []
     for entry in reversed(_LOG_BUFFER):
-        if min_rank and level_rank.get(entry.get("level", ""), 0) < min_rank:
+        e_lvl = str(entry.get("level", "")).upper()
+        if lvl == "SECURITY":
+            if e_lvl != "SECURITY" and entry.get("category") != "security":
+                continue
+        elif min_rank and level_rank.get(e_lvl, 0) < min_rank:
             continue
         if q:
             hay = f"{entry.get('logger', '')} {entry.get('msg', '')}".lower()

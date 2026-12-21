@@ -132,6 +132,76 @@ SOUNDCLOUD_REGEX = re.compile(
 # Хвостовая пунктуация из сообщений: "вот ссылка: https://youtu.be/xxx."
 _URL_TRAILING = '.,;:!?)]}>"\''
 
+MAX_URL_LENGTH = 512
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_SQLI_PATTERNS = (
+    re.compile(r"\bunion\s+(?:all\s+)?select\b", re.IGNORECASE),
+    re.compile(r"\bdrop\s+(?:table|database|schema|index)\b", re.IGNORECASE),
+    re.compile(r"\bdelete\s+from\s+[a-z_][a-z0-9_]*", re.IGNORECASE),
+    re.compile(r"\binsert\s+into\s+[a-z_][a-z0-9_]*", re.IGNORECASE),
+    re.compile(r"\balter\s+table\s+[a-z_][a-z0-9_]*", re.IGNORECASE),
+    re.compile(r"\btruncate\s+table\s+[a-z_][a-z0-9_]*", re.IGNORECASE),
+    re.compile(r"['\"]\s*(?:or|and)\s+(?:['\"]?\d+['\"]?\s*=\s*['\"]?\d+|true\b|false\b)", re.IGNORECASE),
+    re.compile(r";\s*(?:drop|delete|insert|update|alter|select|exec|execute|shutdown|pragma)\b", re.IGNORECASE),
+    re.compile(r"\b(?:pg_sleep|benchmark|waitfor\s+delay)\s*[\s(]", re.IGNORECASE),
+    re.compile(r"\bsleep\s*\(\s*\d+", re.IGNORECASE),
+    re.compile(r"/\*.*?\*/", re.DOTALL),
+)
+_SCRIPT_PATTERNS = (
+    re.compile(r"<\s*script[\s>]", re.IGNORECASE),
+    re.compile(r"\bjavascript\s*:", re.IGNORECASE),
+    re.compile(r"\bon(?:error|load|click|mouseover)\s*=", re.IGNORECASE),
+)
+_TRAVERSAL_RE = re.compile(r"(?:\.\./|\.\.\\){2,}")
+_SHELL_INJECT_RE = re.compile(r"\$\([^)]+\)|`[^`]+`")
+
+
+def inspect_url_safety(raw_text: str, extracted_url: Optional[str] = None) -> Optional[str]:
+    """
+    Проверяет пользовательский текст/ссылку на признаки SQLi, XSS, path traversal,
+    option-injection для yt-dlp и переполнения длины.
+    Возвращает код причины при блокировке или None, если всё безопасно.
+    """
+    from urllib.parse import unquote
+
+    if extracted_url is not None:
+        u = str(extracted_url)
+        if _CTRL_CHARS_RE.search(u):
+            return "control_chars"
+        if u.lstrip().startswith("-"):
+            return "option_injection"
+        if len(u) > MAX_URL_LENGTH:
+            return "url_too_long"
+        u_dec = unquote(u)
+        if _CTRL_CHARS_RE.search(u_dec):
+            return "control_chars"
+        if _TRAVERSAL_RE.search(u_dec):
+            return "path_traversal"
+        if _SHELL_INJECT_RE.search(u_dec):
+            return "shell_injection"
+        for pat in _SCRIPT_PATTERNS:
+            if pat.search(u_dec):
+                return "script_pattern"
+        for pat in _SQLI_PATTERNS:
+            if pat.search(u_dec):
+                return "sqli_pattern"
+
+    raw = str(raw_text or "")
+    if not raw:
+        return None
+    if _CTRL_CHARS_RE.search(raw):
+        return "control_chars"
+    raw_dec = unquote(raw) if "%" in raw else raw
+    for pat in _SCRIPT_PATTERNS:
+        if pat.search(raw_dec):
+            return "script_pattern"
+    for pat in _SQLI_PATTERNS:
+        if pat.search(raw_dec):
+            return "sqli_pattern"
+    if extracted_url and _SHELL_INJECT_RE.search(raw_dec):
+        return "shell_injection"
+    return None
+
 def detect_platform(text: str):
     if not text:
         return None
@@ -838,11 +908,18 @@ async def download_video(url: str, user_id: int, progress_callback=None):
       с авто-переходом в MP3/M4A аудио при превышении 50 МБ (для 1-2 часовых роликов);
     - Instagram -> yt-dlp + embed/photo fallback.
     """
+    bad_reason = inspect_url_safety(url, url)
+    if bad_reason:
+        raise Exception(f"unsafe_url:{bad_reason}")
+
     platform = detect_platform(url)
     if not platform:
         raise Exception("unsupported_platform")
 
     clean_url = extract_url(url) or url
+    clean_bad = inspect_url_safety(clean_url, clean_url)
+    if clean_bad:
+        raise Exception(f"unsafe_url:{clean_bad}")
     import uuid
     uid = str(uuid.uuid4())[:8]
     output_prefix = os.path.join(DOWNLOAD_DIR, f"vid_{user_id}_{uid}")

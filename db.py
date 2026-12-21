@@ -404,6 +404,22 @@ def _init_postgres_schema(conn: _PgConnAdapter) -> None:
             PRIMARY KEY (day, platform)
         )
     """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS server_logs (
+            id BIGSERIAL PRIMARY KEY,
+            ts DOUBLE PRECISION NOT NULL,
+            day TEXT NOT NULL,
+            level TEXT NOT NULL,
+            category TEXT DEFAULT 'app',
+            logger TEXT DEFAULT '',
+            user_id BIGINT DEFAULT 0,
+            platform TEXT DEFAULT '',
+            message TEXT NOT NULL,
+            url_snippet TEXT DEFAULT ''
+        )
+    """)
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_server_logs_ts ON server_logs(ts DESC)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_server_logs_level_ts ON server_logs(level, ts DESC)")
     conn.commit()
 
 
@@ -570,6 +586,22 @@ def _init_sqlite_schema(conn: sqlite3.Connection) -> None:
             PRIMARY KEY (day, platform)
         )
     """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS server_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts REAL NOT NULL,
+            day TEXT NOT NULL,
+            level TEXT NOT NULL,
+            category TEXT DEFAULT 'app',
+            logger TEXT DEFAULT '',
+            user_id INTEGER DEFAULT 0,
+            platform TEXT DEFAULT '',
+            message TEXT NOT NULL,
+            url_snippet TEXT DEFAULT ''
+        )
+    """)
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_server_logs_ts ON server_logs(ts DESC)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_server_logs_level_ts ON server_logs(level, ts DESC)")
     conn.commit()
 
 
@@ -757,7 +789,143 @@ def rollup_and_prune_analytics(keep_days: int = 90, db_path: str = None) -> int:
             conn.commit()
     except Exception as e:
         logger.warning("rollup_and_prune_analytics error: %s", e)
+    try:
+        prune_server_logs(keep_days=30, max_rows=2000, db_path=db_path)
+    except Exception:
+        pass
     return pruned
+
+
+def insert_server_log(
+    level: str,
+    message: str,
+    *,
+    category: str = "app",
+    logger_name: str = "",
+    user_id: int = 0,
+    platform: str = "",
+    url_snippet: str = "",
+    ts: Optional[float] = None,
+    db_path: str = None,
+) -> None:
+    """Сохраняет WARNING/ERROR/CRITICAL/SECURITY события в постоянный журнал server_logs."""
+    now_ts = float(ts if ts is not None else time.time())
+    day_str = _utc_day(now_ts)
+    lvl = str(level or "WARNING").strip().upper()[:16]
+    if lvl == "WARN":
+        lvl = "WARNING"
+    try:
+        with get_db_connection(db_path) as conn:
+            conn.execute("""
+                INSERT INTO server_logs
+                (ts, day, level, category, logger, user_id, platform, message, url_snippet)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                now_ts,
+                day_str,
+                lvl,
+                str(category or "app")[:24].lower(),
+                str(logger_name or "")[:40],
+                int(user_id or 0),
+                str(platform or "")[:24].lower(),
+                str(message or "")[:500],
+                str(url_snippet or "")[:240],
+            ))
+            conn.commit()
+    except Exception:
+        # Никогда не логируем ошибку записи логов через logger, чтобы избежать рекурсии
+        pass
+
+
+def prune_server_logs(keep_days: int = 30, max_rows: int = 2000, db_path: str = None) -> int:
+    """Удаляет устаревшие логи старше keep_days и удерживает таблицу в пределах max_rows."""
+    cutoff_ts = time.time() - max(1, int(keep_days)) * 86400
+    removed = 0
+    try:
+        with get_db_connection(db_path) as conn:
+            cur = conn.cursor()
+            c1 = cur.execute("DELETE FROM server_logs WHERE ts < ?", (cutoff_ts,))
+            removed += max(0, c1.rowcount or 0)
+            row = cur.execute(
+                "SELECT ts FROM server_logs ORDER BY ts DESC LIMIT 1 OFFSET ?",
+                (max(1, int(max_rows)) - 1,),
+            ).fetchone()
+            if row and row[0] is not None:
+                c2 = cur.execute("DELETE FROM server_logs WHERE ts < ?", (float(row[0]),))
+                removed += max(0, c2.rowcount or 0)
+            conn.commit()
+    except Exception:
+        pass
+    return removed
+
+
+def get_server_logs(
+    level: str = "ALL",
+    search: str = "",
+    category: str = "",
+    limit: int = 120,
+    db_path: str = None,
+) -> List[Dict[str, Any]]:
+    """Читает сохранённые WARNING/ERROR/SECURITY логи из БД (от новых к старым)."""
+    lvl = (level or "ALL").strip().upper()
+    if lvl == "WARN":
+        lvl = "WARNING"
+    cat = (category or "").strip().lower()
+    q = (search or "").strip().lower()
+    lim = max(1, min(300, int(limit or 120)))
+
+    clauses: List[str] = []
+    params: List[Any] = []
+    if lvl == "SECURITY":
+        clauses.append("(level = ? OR category = ?)")
+        params.extend(["SECURITY", "security"])
+    elif lvl == "ERROR":
+        clauses.append("level IN ('ERROR', 'CRITICAL')")
+    elif lvl == "WARNING":
+        clauses.append("level IN ('WARNING', 'SECURITY', 'ERROR', 'CRITICAL')")
+
+    if cat and cat != "all":
+        clauses.append("category = ?")
+        params.append(cat)
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    fetch_lim = lim * 3 if q else lim
+
+    out: List[Dict[str, Any]] = []
+    try:
+        with get_db_connection(db_path) as conn:
+            rows = conn.execute(
+                f"""
+                SELECT ts, level, category, logger, user_id, platform, message, url_snippet
+                FROM server_logs
+                {where_sql}
+                ORDER BY ts DESC
+                LIMIT ?
+                """,
+                tuple(params) + (fetch_lim,),
+            ).fetchall()
+        for ts_v, lv, cg, lg, uid, plat, msg, u_snip in rows:
+            item = {
+                "ts": round(float(ts_v or 0.0), 2),
+                "time": time.strftime("%d.%m %H:%M:%S", time.gmtime(float(ts_v or 0.0))),
+                "level": str(lv or "WARNING"),
+                "category": str(cg or "app"),
+                "logger": str(lg or ""),
+                "user_id": int(uid or 0),
+                "platform": str(plat or ""),
+                "msg": str(msg or ""),
+                "url": str(u_snip or ""),
+            }
+            if q:
+                hay = f"{item['logger']} {item['msg']} {item['url']} {item['platform']} {item['user_id']}".lower()
+                if q not in hay:
+                    continue
+            out.append(item)
+            if len(out) >= lim:
+                break
+    except Exception:
+        return []
+    return out
 
 
 def _summary_cutoff_day(days: int) -> Optional[str]:
