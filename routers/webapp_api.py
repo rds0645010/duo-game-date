@@ -20,6 +20,7 @@ import youtube_service
 from downloader import detect_platform, download_video, FFMPEG_PATH, DOWNLOAD_DIR
 from . import app as _app
 from .admin import verify_telegram_init_data
+from . import monitoring as _monitoring
 
 logger = logging.getLogger(__name__)
 router = Router(name="webapp_api")
@@ -104,15 +105,17 @@ async def cmd_start(message: types.Message, command: CommandObject = None):
         f"Открой лобби игр ниже или скинь ссылку прямо в чат 👇"
     )
 
-    keyboard = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="🎮 Открыть лобби DUO ✨", web_app=WebAppInfo(url=app_link))],
-            [
-                InlineKeyboardButton(text="🎵 Найти музыку (/music)", callback_data="btn_music_search"),
-                InlineKeyboardButton(text="⚙️ Настройки", callback_data="open_settings"),
-            ],
-        ]
-    )
+    kb_rows = [
+        [InlineKeyboardButton(text="🎮 Открыть лобби DUO ✨", web_app=WebAppInfo(url=app_link))],
+        [
+            InlineKeyboardButton(text="🎵 Найти музыку (/music)", callback_data="btn_music_search"),
+            InlineKeyboardButton(text="⚙️ Настройки", callback_data="open_settings"),
+        ],
+    ]
+    # Кнопка мониторинга отображается СТРОГО только администратору (ADMIN_ID)
+    if a.is_bot_admin(user.id):
+        kb_rows.append([InlineKeyboardButton(text="📊 Панель админа", callback_data="adm:home")])
+    keyboard = InlineKeyboardMarkup(inline_keyboard=kb_rows)
 
     try:
         await a.bot.set_chat_menu_button(
@@ -631,18 +634,25 @@ def create_web_app():
                 resp = ex
         resp.headers["Access-Control-Allow-Origin"] = "*"
         resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-        resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Telegram-Init-Data"
+        resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Telegram-Init-Data, X-Admin-Token, X-Debug-Key"
         return resp
 
     app.middlewares.append(cors_middleware)
     app.router.add_get("/", handle_health)
     app.router.add_get("/health", handle_health)
+    app.router.add_get("/dashboard", _monitoring.handle_dashboard)
+    app.router.add_get("/telegram-web-app.js", _monitoring.handle_telegram_webapp_js)
     app.router.add_get("/stream/{media_key}", handle_stream_video)
     app.router.add_get("/api/logs", handle_api_logs)
     app.router.add_get("/api/warp", handle_api_warp)
     app.router.add_get("/api/test_dl", handle_api_test_dl)
     app.router.add_get("/api/check_user", handle_api_check_user)
     app.router.add_post("/api/send_invite", handle_api_send_invite)
+    app.router.add_get("/api/admin/overview", _monitoring.handle_admin_overview)
+    app.router.add_get("/api/admin/timeseries", _monitoring.handle_admin_timeseries)
+    app.router.add_get("/api/admin/logs", _monitoring.handle_admin_logs)
+    app.router.add_post("/api/admin/action", _monitoring.handle_admin_action)
+    app.router.add_get("/api/admin/export.csv", _monitoring.handle_admin_export_csv)
 
     if a.bot and a.USE_WEBHOOK:
         webhook_requests_handler = SimpleRequestHandler(

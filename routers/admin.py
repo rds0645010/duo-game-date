@@ -101,6 +101,41 @@ def debug_api_allowed(request) -> bool:
     return hmac.compare_digest(request.query.get("key", ""), a.DEBUG_API_KEY)
 
 
+def create_admin_web_token(user_id: int, bot_token: str, ttl_seconds: int = 7 * 86400) -> str:
+    """Создаёт подписанный HMAC-SHA256 токен для открытия веб-дашборда с ПК без пароля."""
+    if not bot_token or not user_id:
+        return ""
+    uid = int(user_id)
+    exp = int(time.time()) + max(60, int(ttl_seconds))
+    key = hashlib.sha256(b"DuoAdminWeb:" + bot_token.encode("utf-8")).digest()
+    payload = f"{uid}.{exp}".encode("utf-8")
+    sig = hmac.new(key, payload, hashlib.sha256).hexdigest()
+    return f"{uid}.{exp}.{sig}"
+
+
+def verify_admin_web_token(token: str, bot_token: str) -> Optional[int]:
+    """Проверяет подпись, срок действия и админ-права токена веб-дашборда."""
+    if not token or not bot_token:
+        return None
+    parts = token.strip().split(".")
+    if len(parts) != 3:
+        return None
+    uid_s, exp_s, received_sig = parts
+    if not uid_s.isdigit() or not exp_s.isdigit():
+        return None
+    uid = int(uid_s)
+    exp = int(exp_s)
+    if exp <= int(time.time()):
+        return None
+    key = hashlib.sha256(b"DuoAdminWeb:" + bot_token.encode("utf-8")).digest()
+    expected_sig = hmac.new(key, f"{uid}.{exp}".encode("utf-8"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected_sig, received_sig):
+        return None
+    if not is_bot_admin(uid):
+        return None
+    return uid
+
+
 @router.message(Command("cookies"))
 async def handle_cookies_command(message: types.Message):
     a = _app()

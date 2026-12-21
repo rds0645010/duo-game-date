@@ -36,3 +36,7 @@ services:
       # получения file_id в инлайне и фоновой предзагрузки слайдов без касания ЛС.
       - key: STORAGE_CHANNEL_ID
         sync: false
+      # Необязательно: бесплатный Neon PostgreSQL (DATABASE_URL) для вечной статистики,
+      # кэша file_id и истории между перезапусками Render. Если пусто — локальный SQLite.
+      - key: DATABASE_URL
+        sync: false

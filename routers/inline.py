@@ -12,6 +12,7 @@ import asyncio
 import logging
 from typing import Optional
 
+import telemetry
 from aiogram import Router, F
 from aiogram.types import (
     InlineQuery,
@@ -246,6 +247,11 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
         p_noun = c_info.get("label", "медиа")
         p_icon = c_info.get("icon", "⚡")
         plat_source = c_info.get("platform", "").capitalize() or "Медиа"
+        target_platform = c_info.get("platform") or detect_platform(url) or "other"
+        is_heavy = target_platform in ("youtube", "spotify", "soundcloud", "music")
+        t_start = time.monotonic()
+        dl_size = 0
+        dl_marked = False
 
         loading_kb = InlineKeyboardMarkup(
             inline_keyboard=[[InlineKeyboardButton(text=f"⏳ Загрузка {p_noun}...", callback_data=f"get_vid:{token}")]]
@@ -259,8 +265,10 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
         is_audio = (cached.get("media_type") == "audio") if cached else False
         stream_fallback_url = None
         res = None
+        was_cache_hit = bool(file_id)
 
         if not file_id:
+            heavy_sem_acquired = False
             try:
                 await a.safe_edit_status(
                     inline_message_id=inline_message_id,
@@ -279,7 +287,17 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
                     reply_markup=loading_kb,
                     throttle_seconds=1.2,
                 )
+                if is_heavy:
+                    await a.HEAVY_MEDIA_SEMAPHORE.acquire()
+                    heavy_sem_acquired = True
+                telemetry.mark_download_start(f"inline:{target_platform}")
+                dl_marked = True
                 res = await download_video(url, user_id, progress_callback=progress_cb)
+                if res and isinstance(res, dict) and res.get("file_path") and os.path.exists(res["file_path"]):
+                    try:
+                        dl_size = os.path.getsize(res["file_path"])
+                    except OSError:
+                        dl_size = 0
 
                 # Обработка каруселей / слайдшоу (включая Fast-Track)
                 if res and isinstance(res, dict) and res.get("is_album") and (res.get("photos") or res.get("photo_urls")):
@@ -449,8 +467,17 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
                     raise Exception("download_failed")
             except Exception as e:
                 logging.error(f"Inline download error for {url}: {e}")
-                target_platform = detect_platform(url)
-                err_text = a.format_friendly_error(e, platform=target_platform)
+                tp_err = detect_platform(url)
+                telemetry.emit_event(
+                    "inline",
+                    user_id=user_id,
+                    platform=tp_err or target_platform,
+                    mode="inline",
+                    status="error",
+                    duration_ms=int((time.monotonic() - t_start) * 1000),
+                    error_code=str(e)[:80],
+                )
+                err_text = a.format_friendly_error(e, platform=tp_err)
                 retry_kb = InlineKeyboardMarkup(
                     inline_keyboard=[[InlineKeyboardButton(text="🔄 Попробовать снова", callback_data=f"retry_dl:{token}")]]
                 )
@@ -464,6 +491,14 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
                 except Exception:
                     pass
                 return
+            finally:
+                if dl_marked:
+                    telemetry.mark_download_end()
+                    dl_marked = False
+                if heavy_sem_acquired:
+                    a.HEAVY_MEDIA_SEMAPHORE.release()
+                if is_heavy or dl_size >= 5 * 1024 * 1024:
+                    telemetry.reclaim_memory("inline_heavy")
 
         media_src = file_id or stream_fallback_url
         if media_src:
@@ -533,6 +568,15 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
                     else:
                         raise emm_err
                 logging.info(f"Successfully replaced inline message {inline_message_id} with media!")
+                telemetry.emit_event(
+                    "inline",
+                    user_id=user_id,
+                    platform=plat or target_platform,
+                    mode="inline",
+                    status="cache_hit" if was_cache_hit else "ok",
+                    duration_ms=int((time.monotonic() - t_start) * 1000),
+                    size_bytes=dl_size,
+                )
             except Exception as edit_err:
                 logging.error(f"Failed to edit_message_media: {edit_err}")
                 err_kb = InlineKeyboardMarkup(inline_keyboard=[

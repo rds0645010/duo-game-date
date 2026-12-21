@@ -4,9 +4,11 @@
 
 import os
 import html
+import time
 import uuid
 import logging
 
+import telemetry
 from aiogram import Router, F, types
 from aiogram.filters import Command, CommandObject
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, FSInputFile
@@ -147,8 +149,16 @@ async def handle_music_download_callback(callback: CallbackQuery):
 
     uid = str(uuid.uuid4())[:8]
     output_prefix = os.path.join(DOWNLOAD_DIR, f"music_{callback.from_user.id}_{uid}")
+    t_start = time.monotonic()
+    file_sz = 0
+    sem_held = False
+    dl_marked = False
 
     try:
+        await a.HEAVY_MEDIA_SEMAPHORE.acquire()
+        sem_held = True
+        telemetry.mark_download_start("music")
+        dl_marked = True
         warp_proxy_url = None
         if warp_proxy and hasattr(warp_proxy, "warp") and warp_proxy.warp.enabled and warp_proxy.warp.supported:
             try:
@@ -166,6 +176,11 @@ async def handle_music_download_callback(callback: CallbackQuery):
 
         if not res or not res.get("file_path") or not os.path.exists(res["file_path"]):
             raise Exception("audio_file_missing")
+
+        try:
+            file_sz = os.path.getsize(res["file_path"])
+        except OSError:
+            file_sz = 0
 
         await a.safe_edit_status(
             status_msg,
@@ -196,15 +211,37 @@ async def handle_music_download_callback(callback: CallbackQuery):
             await status_msg.delete()
         except Exception:
             pass
+        telemetry.emit_event(
+            "music",
+            user_id=callback.from_user.id,
+            platform="music",
+            mode="pm",
+            status="ok",
+            duration_ms=int((time.monotonic() - t_start) * 1000),
+            size_bytes=file_sz,
+        )
 
     except Exception as dl_err:
         logging.error(f"Error downloading selected track: {dl_err}")
+        telemetry.emit_event(
+            "music",
+            user_id=callback.from_user.id,
+            platform="music",
+            mode="pm",
+            status="error",
+            duration_ms=int((time.monotonic() - t_start) * 1000),
+            error_code=str(dl_err)[:80],
+        )
         err_msg = a.format_friendly_error(dl_err, platform="music")
         await a.safe_edit_status(
             status_msg,
             f"❌ <b>Не удалось скачать аудиозапись:</b> {err_msg}",
         )
     finally:
+        if dl_marked:
+            telemetry.mark_download_end()
+        if sem_held:
+            a.HEAVY_MEDIA_SEMAPHORE.release()
         try:
             for f in os.listdir(DOWNLOAD_DIR):
                 if f.startswith(f"music_{callback.from_user.id}_{uid}"):
@@ -213,6 +250,7 @@ async def handle_music_download_callback(callback: CallbackQuery):
                         os.remove(p)
         except Exception:
             pass
+        telemetry.reclaim_memory("music")
 
 
 @router.callback_query(F.data.startswith("cancel_m:"))

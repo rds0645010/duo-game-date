@@ -35,10 +35,12 @@ import warp_proxy
 import music_service
 import db
 import http_pool
+import telemetry
 import routers
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+telemetry.install_log_handler()
 
 # 📋 ДИАГНОСТИКА И ЛОГИРОВАНИЕ ОШИБОК
 recent_errors = []
@@ -71,7 +73,7 @@ ADMIN_ID_RAW = os.getenv("ADMIN_ID", "").strip()
 ADMIN_IDS = set([x.strip() for x in ADMIN_ID_RAW.split(",") if x.strip()])
 DEBUG_API_KEY = os.getenv("DEBUG_API_KEY", "").strip()
 
-TIKTOK_SEMAPHORE = asyncio.Semaphore(5)
+TIKTOK_SEMAPHORE = asyncio.Semaphore(3)
 tiktok_waiting_count = 0
 tiktok_lock = asyncio.Lock()
 
@@ -84,10 +86,11 @@ try:
 except ValueError:
     MAX_YOUTUBE_DOWNLOADS = 1
 YOUTUBE_SEMAPHORE = asyncio.Semaphore(MAX_YOUTUBE_DOWNLOADS)
+HEAVY_MEDIA_SEMAPHORE = YOUTUBE_SEMAPHORE
 youtube_waiting_count = 0
 youtube_lock = asyncio.Lock()
 
-MUSIC_SEMAPHORE = asyncio.Semaphore(3)
+MUSIC_SEMAPHORE = asyncio.Semaphore(1)
 music_waiting_count = 0
 music_lock = asyncio.Lock()
 
@@ -249,6 +252,22 @@ def create_invite_record(sender_id, sender_name, recipient_username, place, day,
 
 def get_invite_record(invite_id: int):
     return db.get_invite_record(invite_id, db_path=DB_PATH)
+
+
+def get_storage_backend() -> str:
+    return db.get_storage_backend(db_path=DB_PATH)
+
+
+def get_analytics_summary(days: int = 1):
+    return db.get_analytics_summary(days=days, db_path=DB_PATH)
+
+
+def get_analytics_timeseries(period: str = "30d"):
+    return db.get_analytics_timeseries(period=period, db_path=DB_PATH)
+
+
+def get_recent_analytics_events(limit: int = 30):
+    return db.get_recent_analytics_events(limit=limit, db_path=DB_PATH)
 
 
 # ==========================================
@@ -667,10 +686,24 @@ from routers.admin import (  # noqa: E402
     is_bot_admin,
     admin_denied_text,
     verify_telegram_init_data,
+    create_admin_web_token,
+    verify_admin_web_token,
     debug_api_allowed as _debug_api_allowed,
     handle_cookies_command,
     handle_del_cookies_command,
     handle_cookies_document,
+)
+from routers.monitoring import (  # noqa: E402
+    authorize_admin_request,
+    handle_dashboard,
+    handle_telegram_webapp_js,
+    handle_admin_overview,
+    handle_admin_timeseries,
+    handle_admin_logs,
+    handle_admin_action,
+    handle_admin_export_csv,
+    cmd_admin,
+    handle_admin_callback,
 )
 from routers.slideshow import (  # noqa: E402
     expire_slideshow_session as _expire_slideshow_session,
@@ -787,11 +820,12 @@ async def storage_janitor(interval_seconds: int = 900, max_age_seconds: int = 2 
                     pass
 
             pruned = await db.run_db(db.cleanup_old_db_records, DB_PATH)
-            pruned_total = sum(pruned.values()) if isinstance(pruned, dict) else 0
+            rolled = await db.run_db(db.rollup_and_prune_analytics, 90, DB_PATH)
+            pruned_total = (sum(pruned.values()) if isinstance(pruned, dict) else 0) + int(rolled or 0)
             if removed or stale_sids or pruned_total:
                 logging.info(
                     f"🧹 Janitor: удалено файлов {removed} ({freed / 1048576:.1f} МБ), "
-                    f"выгружено слайдшоу из RAM: {len(stale_sids)}, очищено в БД: {pruned}"
+                    f"выгружено слайдшоу из RAM: {len(stale_sids)}, очищено в БД: {pruned}, rollup: {rolled}"
                 )
         except Exception as e:
             logging.warning(f"storage_janitor error: {e}")
@@ -829,7 +863,9 @@ async def main():
 
     keepalive_task = asyncio.create_task(keep_alive_ping())
     janitor_task = asyncio.create_task(storage_janitor())
+    watchdog_task = asyncio.create_task(telemetry.ram_watchdog_loop(sys.modules[__name__]))
     asyncio.create_task(warm_up_warp())
+    telemetry.emit_event("startup", platform="system", mode="boot", status="ok")
 
     try:
         if bot:
@@ -877,7 +913,7 @@ async def main():
             while True:
                 await asyncio.sleep(3600)
     finally:
-        for t in (keepalive_task, janitor_task):
+        for t in (keepalive_task, janitor_task, watchdog_task):
             t.cancel()
         await http_pool.close_http_session()
         await runner.cleanup()

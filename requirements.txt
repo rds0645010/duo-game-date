@@ -6,3 +6,6 @@ imageio-ffmpeg>=0.5.1
 # Impersonation для Instagram: без него yt-dlp не проходит логин-стену
 # и бот сваливается на обложку видео вместо самого ролика.
 curl-cffi>=0.7.0
+# Опциональный драйвер PostgreSQL (Neon free tier через DATABASE_URL).
+# Если DATABASE_URL не задан — бот автоматически работает на локальном SQLite.
+psycopg[binary]>=3.2.0

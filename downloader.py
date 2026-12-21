@@ -346,7 +346,7 @@ async def download_file_from_url(
         downloaded = 0
         t0 = time.time()
         with open(output_path, "wb") as f:
-            async for chunk in resp.content.iter_chunked(1024 * 1024):
+            async for chunk in resp.content.iter_chunked(256 * 1024):
                 downloaded += len(chunk)
                 if downloaded > max_size_bytes:
                     raise Exception("file_too_large")
@@ -660,9 +660,9 @@ def _download_ytdlp_sync(
         'retries': 0 if (plat == "instagram" and not proxy) else 2,
         'fragment_retries': 2,
         'socket_timeout': socket_timeout,
-        'concurrent_fragment_downloads': 4,
-        'buffersize': 1024 * 1024,
-        'http_chunk_size': 5242880,
+        'concurrent_fragment_downloads': 2,
+        'buffersize': 256 * 1024,
+        'http_chunk_size': 2 * 1024 * 1024,
         'overwrites': True,
         'http_headers': (
             {'Accept-Language': 'en-US,en;q=0.9'}
@@ -852,13 +852,14 @@ async def download_video(url: str, user_id: int, progress_callback=None):
 
     # 2. YOUTUBE SHORTS / Обычные видео / Подкасты: полностью независимая система
     elif platform == "youtube":
-        res = await youtube_service.download_youtube(
-            clean_url,
-            output_prefix,
-            _download_ytdlp_sync,
-            warp_proxy,
-            progress_callback=progress_callback
-        )
+        async with _youtube_download_lock:
+            res = await youtube_service.download_youtube(
+                clean_url,
+                output_prefix,
+                _download_ytdlp_sync,
+                warp_proxy,
+                progress_callback=progress_callback
+            )
 
     # 3. INSTAGRAM REELS: полностью независимая система
     elif platform == "instagram":
@@ -876,75 +877,77 @@ async def download_video(url: str, user_id: int, progress_callback=None):
     # 4. SPOTIFY: извлечение метаданных и скачивание трека
     elif platform == "spotify":
         import music_service
-        warp_proxy_url = None
-        if warp_proxy and hasattr(warp_proxy, "warp") and warp_proxy.warp.enabled and warp_proxy.warp.supported:
-            try:
-                if await warp_proxy.warp.ensure_ready(timeout=20.0):
-                    warp_proxy_url = warp_proxy.warp.proxy_url
-            except Exception as w_err:
-                logger.warning(f"WARP ensure_ready notice for Spotify: {w_err}")
+        async with _youtube_download_lock:
+            warp_proxy_url = None
+            if warp_proxy and hasattr(warp_proxy, "warp") and warp_proxy.warp.enabled and warp_proxy.warp.supported:
+                try:
+                    if await warp_proxy.warp.ensure_ready(timeout=20.0):
+                        warp_proxy_url = warp_proxy.warp.proxy_url
+                except Exception as w_err:
+                    logger.warning(f"WARP ensure_ready notice for Spotify: {w_err}")
 
-        s_data = await music_service.fetch_spotify_metadata(clean_url, proxy_url=warp_proxy_url)
-        track_title = s_data.get("title") if s_data else None
-        artist = s_data.get("artist") if s_data else None
-        if artist and str(artist).startswith("http"):
-            artist = None
-        thumb_url = s_data.get("thumbnail_url") if s_data else None
+            s_data = await music_service.fetch_spotify_metadata(clean_url, proxy_url=warp_proxy_url)
+            track_title = s_data.get("title") if s_data else None
+            artist = s_data.get("artist") if s_data else None
+            if artist and str(artist).startswith("http"):
+                artist = None
+            thumb_url = s_data.get("thumbnail_url") if s_data else None
 
-        if artist and track_title:
-            query = f"{artist} - {track_title}"
-        elif track_title:
-            query = f"{track_title} audio"
-        else:
-            query = clean_url
+            if artist and track_title:
+                query = f"{artist} - {track_title}"
+            elif track_title:
+                query = f"{track_title} audio"
+            else:
+                query = clean_url
 
-        tracks = await music_service.search_tracks(
-            query,
-            limit=5,
-            target_artist=artist or "",
-            target_title=track_title or "",
-            proxy_url=warp_proxy_url
-        )
-        if not tracks and warp_proxy_url:
             tracks = await music_service.search_tracks(
                 query,
                 limit=5,
                 target_artist=artist or "",
                 target_title=track_title or "",
-                proxy_url=None
+                proxy_url=warp_proxy_url
             )
-        if not tracks:
-            raise Exception("spotify_track_not_found")
+            if not tracks and warp_proxy_url:
+                tracks = await music_service.search_tracks(
+                    query,
+                    limit=5,
+                    target_artist=artist or "",
+                    target_title=track_title or "",
+                    proxy_url=None
+                )
+            if not tracks:
+                raise Exception("spotify_track_not_found")
 
-        chosen = tracks[0]
-        res = await music_service.download_track(
-            chosen,
-            output_prefix,
-            custom_artist=artist,
-            custom_title=track_title,
-            custom_thumb_url=thumb_url,
-            progress_callback=progress_callback,
-            proxy_url=warp_proxy_url
-        )
-        res["is_audio"] = True
+            chosen = tracks[0]
+            res = await music_service.download_track(
+                chosen,
+                output_prefix,
+                custom_artist=artist,
+                custom_title=track_title,
+                custom_thumb_url=thumb_url,
+                progress_callback=progress_callback,
+                proxy_url=warp_proxy_url
+            )
+            res["is_audio"] = True
 
     # 5. SOUNDCLOUD: скачивание аудио
     elif platform == "soundcloud":
         import music_service
-        warp_proxy_url = None
-        if warp_proxy and hasattr(warp_proxy, "warp") and warp_proxy.warp.enabled and warp_proxy.warp.supported:
-            try:
-                if await warp_proxy.warp.ensure_ready(timeout=20.0):
-                    warp_proxy_url = warp_proxy.warp.proxy_url
-            except Exception:
-                pass
-        res = await music_service.download_track(
-            clean_url,
-            output_prefix,
-            progress_callback=progress_callback,
-            proxy_url=warp_proxy_url
-        )
-        res["is_audio"] = True
+        async with _youtube_download_lock:
+            warp_proxy_url = None
+            if warp_proxy and hasattr(warp_proxy, "warp") and warp_proxy.warp.enabled and warp_proxy.warp.supported:
+                try:
+                    if await warp_proxy.warp.ensure_ready(timeout=20.0):
+                        warp_proxy_url = warp_proxy.warp.proxy_url
+                except Exception:
+                    pass
+            res = await music_service.download_track(
+                clean_url,
+                output_prefix,
+                progress_callback=progress_callback,
+                proxy_url=warp_proxy_url
+            )
+            res["is_audio"] = True
 
     if res:
         return http_pool.normalize_media_result(res, default_platform=platform)

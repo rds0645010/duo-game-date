@@ -1,6 +1,9 @@
 """
-Изолированный слой работы с SQLite (WAL-режим, контекстный менеджер соединений,
-асинхронная обёртка run_db и автоочистка устаревших токенов/сессий/кэша).
+Изолированный слой хранения данных с двойным бэкендом:
+- Neon PostgreSQL (если задан DATABASE_URL и установлен psycopg) — вечная статистика и кэш на Render;
+- SQLite WAL (по умолчанию локально и для автотестов, а также авто-fallback при сбое Postgres).
+
+Содержит таблицы бота и аналитики (`analytics_events` за 90 дней + `daily_metrics` навсегда).
 """
 
 import re
@@ -9,25 +12,174 @@ import time
 import uuid
 import asyncio
 import logging
+import os
 import sqlite3
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any, List, Callable, Tuple
 
 logger = logging.getLogger(__name__)
 
 DB_PATH = "users.db"
 
+_pg_disabled = False
+_pg_fallback_error = ""
+_psycopg_mod = None
+_psycopg_checked = False
+
+
+def get_database_url() -> str:
+    raw = os.getenv("DATABASE_URL", "").strip()
+    if raw.startswith("postgres://"):
+        raw = "postgresql://" + raw[len("postgres://"):]
+    return raw
+
+
+def _load_psycopg():
+    global _psycopg_mod, _psycopg_checked
+    if _psycopg_checked:
+        return _psycopg_mod
+    _psycopg_checked = True
+    try:
+        import psycopg  # type: ignore
+        _psycopg_mod = psycopg
+    except Exception as e:
+        logger.debug("psycopg unavailable, using SQLite: %s", e)
+        _psycopg_mod = None
+    return _psycopg_mod
+
+
+def is_postgres(db_path: str = None) -> bool:
+    """True только для основного хранилища при активном DATABASE_URL и доступном psycopg."""
+    if _pg_disabled:
+        return False
+    if db_path is not None and db_path != DB_PATH:
+        return False
+    url = get_database_url()
+    if not url.startswith("postgresql://"):
+        return False
+    return _load_psycopg() is not None
+
+
+def get_storage_backend(db_path: str = None) -> str:
+    return "postgres" if is_postgres(db_path) else "sqlite"
+
+
+def get_storage_status(db_path: str = None) -> Dict[str, Any]:
+    url = get_database_url()
+    return {
+        "backend": get_storage_backend(db_path),
+        "configured": bool(url.startswith("postgresql://")),
+        "fallback_error": _pg_fallback_error,
+    }
+
+
+def _translate_qmarks(sql: str) -> str:
+    """Преобразует SQLite-плейсхолдеры `?` в PostgreSQL `%s` вне строковых литералов."""
+    out: List[str] = []
+    in_quote = False
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "'":
+            out.append(ch)
+            if in_quote and i + 1 < n and sql[i + 1] == "'":
+                out.append("'")
+                i += 2
+                continue
+            in_quote = not in_quote
+        elif ch == "?" and not in_quote:
+            out.append("%s")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+class _PgCursorAdapter:
+    def __init__(self, cur):
+        self._cur = cur
+        self.lastrowid = None
+
+    @property
+    def rowcount(self) -> int:
+        return self._cur.rowcount
+
+    def execute(self, sql: str, params=None):
+        sql_pg = _translate_qmarks(sql)
+        low = sql_pg.strip().lower()
+        add_returning = (
+            low.startswith("insert into invites")
+            and "returning " not in low
+        )
+        if add_returning:
+            sql_pg = sql_pg.rstrip().rstrip(";") + " RETURNING id"
+        self._cur.execute(sql_pg, params)
+        if add_returning:
+            row = self._cur.fetchone()
+            self.lastrowid = row[0] if row else None
+        return self
+
+    def executemany(self, sql: str, seq):
+        sql_pg = _translate_qmarks(sql)
+        self._cur.executemany(sql_pg, seq)
+        return self
+
+    def fetchone(self):
+        return self._cur.fetchone()
+
+    def fetchall(self):
+        return self._cur.fetchall()
+
+
+class _PgConnAdapter:
+    def __init__(self, conn):
+        self._conn = conn
+        self.is_pg = True
+
+    def cursor(self) -> _PgCursorAdapter:
+        return _PgCursorAdapter(self._conn.cursor())
+
+    def execute(self, sql: str, params=None) -> _PgCursorAdapter:
+        cur = self.cursor()
+        cur.execute(sql, params)
+        return cur
+
+    def executemany(self, sql: str, seq) -> _PgCursorAdapter:
+        cur = self.cursor()
+        cur.executemany(sql, seq)
+        return cur
+
+    def commit(self):
+        self._conn.commit()
+
+    def rollback(self):
+        self._conn.rollback()
+
+    def close(self):
+        self._conn.close()
+
 
 @contextmanager
 def get_db_connection(db_path: str = None):
-    """Открывает соединение SQLite с busy_timeout=5000 и нормальной синхронизацией."""
-    conn = sqlite3.connect(db_path or DB_PATH, timeout=5.0)
-    try:
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA busy_timeout=5000")
-        yield conn
-    finally:
-        conn.close()
+    """Открывает соединение к Neon PostgreSQL или SQLite (с busy_timeout=5000)."""
+    if is_postgres(db_path):
+        pg = _load_psycopg()
+        conn = pg.connect(get_database_url(), connect_timeout=10)
+        adapter = _PgConnAdapter(conn)
+        try:
+            yield adapter
+        finally:
+            adapter.close()
+    else:
+        conn = sqlite3.connect(db_path or DB_PATH, timeout=5.0)
+        try:
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA busy_timeout=5000")
+            yield conn
+        finally:
+            conn.close()
 
 
 async def run_db(func: Callable, *args, **kwargs):
@@ -35,141 +187,323 @@ async def run_db(func: Callable, *args, **kwargs):
     return await asyncio.to_thread(func, *args, **kwargs)
 
 
+def _init_postgres_schema(conn: _PgConnAdapter) -> None:
+    cur = conn.cursor()
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            user_id BIGINT PRIMARY KEY,
+            username TEXT,
+            first_name TEXT,
+            photo_url TEXT,
+            gender TEXT,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS invites (
+            id BIGSERIAL PRIMARY KEY,
+            sender_id BIGINT,
+            sender_name TEXT,
+            recipient_username TEXT,
+            place TEXT,
+            day TEXT,
+            time TEXT,
+            vibe TEXT,
+            duration TEXT,
+            note TEXT,
+            status TEXT DEFAULT 'pending',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS video_cache (
+            url TEXT PRIMARY KEY,
+            file_id TEXT,
+            media_type TEXT DEFAULT 'video',
+            title TEXT,
+            platform TEXT,
+            author TEXT,
+            music TEXT,
+            music_info_json TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS dl_tokens (
+            token TEXT PRIMARY KEY,
+            url TEXT,
+            file_path TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS user_downloads (
+            id BIGSERIAL PRIMARY KEY,
+            user_id BIGINT,
+            url TEXT,
+            canonical_key TEXT,
+            file_id TEXT,
+            media_type TEXT DEFAULT 'video',
+            title TEXT,
+            platform TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    cur.execute(
+        "CREATE INDEX IF NOT EXISTS idx_user_downloads_user ON user_downloads(user_id, created_at DESC)"
+    )
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS user_settings (
+            user_id BIGINT PRIMARY KEY,
+            inline_caption INTEGER DEFAULT 1,
+            save_inline_to_pm INTEGER DEFAULT 0,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS slideshow_sessions (
+            sid TEXT PRIMARY KEY,
+            url TEXT,
+            platform TEXT,
+            title TEXT,
+            author TEXT,
+            total INTEGER,
+            file_ids_json TEXT,
+            photo_urls_json TEXT,
+            music TEXT,
+            music_info_json TEXT,
+            chat_id BIGINT,
+            created_at DOUBLE PRECISION,
+            digg_count INTEGER DEFAULT 0,
+            comment_count INTEGER DEFAULT 0
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS bot_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS analytics_events (
+            id BIGSERIAL PRIMARY KEY,
+            ts DOUBLE PRECISION NOT NULL,
+            day TEXT NOT NULL,
+            user_id BIGINT DEFAULT 0,
+            event_type TEXT NOT NULL,
+            platform TEXT DEFAULT '',
+            mode TEXT DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'ok',
+            duration_ms INTEGER DEFAULT 0,
+            size_bytes BIGINT DEFAULT 0,
+            ram_mb REAL DEFAULT 0,
+            error_code TEXT DEFAULT ''
+        )
+    """)
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_analytics_day_ts ON analytics_events(day, ts)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_analytics_user_day ON analytics_events(user_id, day)")
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS daily_metrics (
+            day TEXT NOT NULL,
+            platform TEXT NOT NULL,
+            total_ok INTEGER DEFAULT 0,
+            total_cache INTEGER DEFAULT 0,
+            total_err INTEGER DEFAULT 0,
+            unique_users INTEGER DEFAULT 0,
+            total_bytes BIGINT DEFAULT 0,
+            max_ram_mb REAL DEFAULT 0,
+            PRIMARY KEY (day, platform)
+        )
+    """)
+    conn.commit()
+
+
+def _init_sqlite_schema(conn: sqlite3.Connection) -> None:
+    cursor = conn.cursor()
+    cursor.execute("PRAGMA journal_mode=WAL")
+    cursor.execute("PRAGMA synchronous=NORMAL")
+    cursor.execute("PRAGMA busy_timeout=5000")
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY,
+            username TEXT,
+            first_name TEXT,
+            photo_url TEXT,
+            gender TEXT,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS invites (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            sender_id INTEGER,
+            sender_name TEXT,
+            recipient_username TEXT,
+            place TEXT,
+            day TEXT,
+            time TEXT,
+            vibe TEXT,
+            duration TEXT,
+            note TEXT,
+            status TEXT DEFAULT 'pending',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS video_cache (
+            url TEXT PRIMARY KEY,
+            file_id TEXT,
+            media_type TEXT DEFAULT 'video',
+            title TEXT,
+            platform TEXT,
+            author TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    for ddl in (
+        "ALTER TABLE video_cache ADD COLUMN media_type TEXT DEFAULT 'video'",
+        "ALTER TABLE video_cache ADD COLUMN music TEXT",
+        "ALTER TABLE video_cache ADD COLUMN music_info_json TEXT",
+    ):
+        try:
+            cursor.execute(ddl)
+        except Exception:
+            pass
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS dl_tokens (
+            token TEXT PRIMARY KEY,
+            url TEXT,
+            file_path TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    try:
+        cursor.execute("ALTER TABLE dl_tokens ADD COLUMN file_path TEXT")
+    except Exception:
+        pass
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS user_downloads (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            url TEXT,
+            canonical_key TEXT,
+            file_id TEXT,
+            media_type TEXT DEFAULT 'video',
+            title TEXT,
+            platform TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    try:
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_user_downloads_user ON user_downloads(user_id, created_at DESC)"
+        )
+    except Exception:
+        pass
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS user_settings (
+            user_id INTEGER PRIMARY KEY,
+            inline_caption INTEGER DEFAULT 1,
+            save_inline_to_pm INTEGER DEFAULT 0,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    try:
+        cursor.execute("ALTER TABLE user_settings ADD COLUMN save_inline_to_pm INTEGER DEFAULT 0")
+    except Exception:
+        pass
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS slideshow_sessions (
+            sid TEXT PRIMARY KEY,
+            url TEXT,
+            platform TEXT,
+            title TEXT,
+            author TEXT,
+            total INTEGER,
+            file_ids_json TEXT,
+            photo_urls_json TEXT,
+            music TEXT,
+            music_info_json TEXT,
+            chat_id INTEGER,
+            created_at REAL,
+            digg_count INTEGER DEFAULT 0,
+            comment_count INTEGER DEFAULT 0
+        )
+    """)
+    for ddl in (
+        "ALTER TABLE slideshow_sessions ADD COLUMN digg_count INTEGER DEFAULT 0",
+        "ALTER TABLE slideshow_sessions ADD COLUMN comment_count INTEGER DEFAULT 0",
+    ):
+        try:
+            cursor.execute(ddl)
+        except Exception:
+            pass
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS bot_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS analytics_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts REAL NOT NULL,
+            day TEXT NOT NULL,
+            user_id INTEGER DEFAULT 0,
+            event_type TEXT NOT NULL,
+            platform TEXT DEFAULT '',
+            mode TEXT DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'ok',
+            duration_ms INTEGER DEFAULT 0,
+            size_bytes INTEGER DEFAULT 0,
+            ram_mb REAL DEFAULT 0,
+            error_code TEXT DEFAULT ''
+        )
+    """)
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_analytics_day_ts ON analytics_events(day, ts)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_analytics_user_day ON analytics_events(user_id, day)")
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS daily_metrics (
+            day TEXT NOT NULL,
+            platform TEXT NOT NULL,
+            total_ok INTEGER DEFAULT 0,
+            total_cache INTEGER DEFAULT 0,
+            total_err INTEGER DEFAULT 0,
+            unique_users INTEGER DEFAULT 0,
+            total_bytes INTEGER DEFAULT 0,
+            max_ram_mb REAL DEFAULT 0,
+            PRIMARY KEY (day, platform)
+        )
+    """)
+    conn.commit()
+
+
 def init_db(db_path: str = None):
-    """Инициализирует таблицы БД, индексы и включает SQLite WAL-режим."""
+    """Инициализирует таблицы БД (Neon PostgreSQL при DATABASE_URL или SQLite WAL)."""
+    global _pg_disabled, _pg_fallback_error
+    if is_postgres(db_path):
+        try:
+            with get_db_connection(db_path) as conn:
+                _init_postgres_schema(conn)
+            _pg_fallback_error = ""
+            logger.info("🐘 База данных инициализирована: PostgreSQL (Neon)")
+            return
+        except Exception as e:
+            _pg_disabled = True
+            _pg_fallback_error = str(e)[:200]
+            logger.warning("⚠️ Не удалось подключиться к PostgreSQL (%s) — переключаюсь на SQLite", e)
+
     with get_db_connection(db_path) as conn:
-        cursor = conn.cursor()
-        cursor.execute("PRAGMA journal_mode=WAL")
-        cursor.execute("PRAGMA synchronous=NORMAL")
-        cursor.execute("PRAGMA busy_timeout=5000")
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                user_id INTEGER PRIMARY KEY,
-                username TEXT,
-                first_name TEXT,
-                photo_url TEXT,
-                gender TEXT,
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS invites (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                sender_id INTEGER,
-                sender_name TEXT,
-                recipient_username TEXT,
-                place TEXT,
-                day TEXT,
-                time TEXT,
-                vibe TEXT,
-                duration TEXT,
-                note TEXT,
-                status TEXT DEFAULT 'pending',
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS video_cache (
-                url TEXT PRIMARY KEY,
-                file_id TEXT,
-                media_type TEXT DEFAULT 'video',
-                title TEXT,
-                platform TEXT,
-                author TEXT,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-        for ddl in (
-            "ALTER TABLE video_cache ADD COLUMN media_type TEXT DEFAULT 'video'",
-            "ALTER TABLE video_cache ADD COLUMN music TEXT",
-            "ALTER TABLE video_cache ADD COLUMN music_info_json TEXT",
-        ):
-            try:
-                cursor.execute(ddl)
-            except Exception:
-                pass
-
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS dl_tokens (
-                token TEXT PRIMARY KEY,
-                url TEXT,
-                file_path TEXT,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-        try:
-            cursor.execute("ALTER TABLE dl_tokens ADD COLUMN file_path TEXT")
-        except Exception:
-            pass
-
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS user_downloads (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER,
-                url TEXT,
-                canonical_key TEXT,
-                file_id TEXT,
-                media_type TEXT DEFAULT 'video',
-                title TEXT,
-                platform TEXT,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-        try:
-            cursor.execute(
-                "CREATE INDEX IF NOT EXISTS idx_user_downloads_user ON user_downloads(user_id, created_at DESC)"
-            )
-        except Exception:
-            pass
-
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS user_settings (
-                user_id INTEGER PRIMARY KEY,
-                inline_caption INTEGER DEFAULT 1,
-                save_inline_to_pm INTEGER DEFAULT 0,
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-        try:
-            cursor.execute("ALTER TABLE user_settings ADD COLUMN save_inline_to_pm INTEGER DEFAULT 0")
-        except Exception:
-            pass
-
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS slideshow_sessions (
-                sid TEXT PRIMARY KEY,
-                url TEXT,
-                platform TEXT,
-                title TEXT,
-                author TEXT,
-                total INTEGER,
-                file_ids_json TEXT,
-                photo_urls_json TEXT,
-                music TEXT,
-                music_info_json TEXT,
-                chat_id INTEGER,
-                created_at REAL,
-                digg_count INTEGER DEFAULT 0,
-                comment_count INTEGER DEFAULT 0
-            )
-        """)
-        for ddl in (
-            "ALTER TABLE slideshow_sessions ADD COLUMN digg_count INTEGER DEFAULT 0",
-            "ALTER TABLE slideshow_sessions ADD COLUMN comment_count INTEGER DEFAULT 0",
-        ):
-            try:
-                cursor.execute(ddl)
-            except Exception:
-                pass
-
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS bot_settings (
-                key TEXT PRIMARY KEY,
-                value TEXT,
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-        conn.commit()
+        _init_sqlite_schema(conn)
+    if db_path is None or db_path == DB_PATH:
+        logger.info("🗄 База данных инициализирована: SQLite WAL (%s)", db_path or DB_PATH)
 
 
 def cleanup_old_db_records(
@@ -180,14 +514,21 @@ def cleanup_old_db_records(
 ) -> Dict[str, int]:
     """Удаляет устаревшие токены, старые сессии слайдшоу и протухшие записи кэша."""
     counts = {"dl_tokens": 0, "slideshow_sessions": 0, "video_cache": 0}
+    use_pg = is_postgres(db_path)
     try:
         with get_db_connection(db_path) as conn:
             cur = conn.cursor()
             try:
-                cur.execute(
-                    "DELETE FROM dl_tokens WHERE created_at IS NOT NULL AND created_at < datetime('now', ?)",
-                    (f"-{int(max_token_age_sec)} seconds",),
-                )
+                if use_pg:
+                    cur.execute(
+                        "DELETE FROM dl_tokens WHERE created_at IS NOT NULL AND created_at < NOW() - (? * INTERVAL '1 second')",
+                        (int(max_token_age_sec),),
+                    )
+                else:
+                    cur.execute(
+                        "DELETE FROM dl_tokens WHERE created_at IS NOT NULL AND created_at < datetime('now', ?)",
+                        (f"-{int(max_token_age_sec)} seconds",),
+                    )
                 counts["dl_tokens"] = max(0, cur.rowcount or 0)
             except Exception as e:
                 logger.debug(f"cleanup dl_tokens notice: {e}")
@@ -203,10 +544,16 @@ def cleanup_old_db_records(
                 logger.debug(f"cleanup slideshow_sessions notice: {e}")
 
             try:
-                cur.execute(
-                    "DELETE FROM video_cache WHERE created_at IS NOT NULL AND created_at < datetime('now', ?)",
-                    (f"-{int(max_cache_age_sec)} seconds",),
-                )
+                if use_pg:
+                    cur.execute(
+                        "DELETE FROM video_cache WHERE created_at IS NOT NULL AND created_at < NOW() - (? * INTERVAL '1 second')",
+                        (int(max_cache_age_sec),),
+                    )
+                else:
+                    cur.execute(
+                        "DELETE FROM video_cache WHERE created_at IS NOT NULL AND created_at < datetime('now', ?)",
+                        (f"-{int(max_cache_age_sec)} seconds",),
+                    )
                 counts["video_cache"] = max(0, cur.rowcount or 0)
             except Exception as e:
                 logger.debug(f"cleanup video_cache notice: {e}")
@@ -216,6 +563,517 @@ def cleanup_old_db_records(
         logger.warning(f"cleanup_old_db_records error: {e}")
     return counts
 
+
+# ───────────────────────────────────────────────────────────────────────────
+# 📊 Аналитика: сырые события (90 дней) + вечные дневные сводки (daily_metrics)
+# ───────────────────────────────────────────────────────────────────────────
+
+def _utc_day(ts: Optional[float] = None) -> str:
+    return time.strftime("%Y-%m-%d", time.gmtime(ts if ts is not None else time.time()))
+
+
+def insert_analytics_event(
+    user_id: int = 0,
+    event_type: str = "download",
+    platform: str = "",
+    mode: str = "",
+    status: str = "ok",
+    duration_ms: int = 0,
+    size_bytes: int = 0,
+    ram_mb: float = 0.0,
+    error_code: str = "",
+    ts: Optional[float] = None,
+    db_path: str = None,
+) -> None:
+    now_ts = float(ts if ts is not None else time.time())
+    day_str = _utc_day(now_ts)
+    try:
+        with get_db_connection(db_path) as conn:
+            conn.execute("""
+                INSERT INTO analytics_events
+                (ts, day, user_id, event_type, platform, mode, status, duration_ms, size_bytes, ram_mb, error_code)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                now_ts,
+                day_str,
+                int(user_id or 0),
+                str(event_type or "download")[:32],
+                str(platform or "")[:24].lower(),
+                str(mode or "")[:24].lower(),
+                str(status or "ok")[:24].lower(),
+                max(0, int(duration_ms or 0)),
+                max(0, int(size_bytes or 0)),
+                float(ram_mb or 0.0),
+                str(error_code or "")[:120],
+            ))
+            conn.commit()
+    except Exception as e:
+        logger.debug("insert_analytics_event skipped: %s", e)
+
+
+def rollup_and_prune_analytics(keep_days: int = 90, db_path: str = None) -> int:
+    """Сворачивает старые события analytics_events в daily_metrics и удаляет сырые строки."""
+    cutoff_ts = time.time() - max(1, int(keep_days)) * 86400
+    cutoff_day = _utc_day(cutoff_ts)
+    pruned = 0
+    try:
+        with get_db_connection(db_path) as conn:
+            cur = conn.cursor()
+            rows = cur.execute("""
+                SELECT
+                    day,
+                    COALESCE(NULLIF(platform, ''), 'other') AS plat,
+                    SUM(CASE WHEN status = 'ok' AND event_type IN ('download', 'inline', 'music', 'slideshow') THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN status = 'cache_hit' AND event_type IN ('download', 'inline', 'music', 'slideshow') THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN status = 'error' AND event_type IN ('download', 'inline', 'music', 'slideshow') THEN 1 ELSE 0 END),
+                    COUNT(DISTINCT CASE WHEN user_id > 0 THEN user_id END),
+                    SUM(CASE WHEN size_bytes > 0 THEN size_bytes ELSE 0 END),
+                    MAX(COALESCE(ram_mb, 0))
+                FROM analytics_events
+                WHERE day < ?
+                GROUP BY day, COALESCE(NULLIF(platform, ''), 'other')
+            """, (cutoff_day,)).fetchall()
+
+            for r in rows:
+                day, plat, ok_c, cache_c, err_c, uniq_u, tot_b, max_r = r
+                cur.execute("""
+                    INSERT INTO daily_metrics
+                    (day, platform, total_ok, total_cache, total_err, unique_users, total_bytes, max_ram_mb)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(day, platform) DO UPDATE SET
+                        total_ok = daily_metrics.total_ok + excluded.total_ok,
+                        total_cache = daily_metrics.total_cache + excluded.total_cache,
+                        total_err = daily_metrics.total_err + excluded.total_err,
+                        unique_users = CASE
+                            WHEN excluded.unique_users > daily_metrics.unique_users THEN excluded.unique_users
+                            ELSE daily_metrics.unique_users
+                        END,
+                        total_bytes = daily_metrics.total_bytes + excluded.total_bytes,
+                        max_ram_mb = CASE
+                            WHEN excluded.max_ram_mb > daily_metrics.max_ram_mb THEN excluded.max_ram_mb
+                            ELSE daily_metrics.max_ram_mb
+                        END
+                """, (
+                    day,
+                    plat,
+                    int(ok_c or 0),
+                    int(cache_c or 0),
+                    int(err_c or 0),
+                    int(uniq_u or 0),
+                    int(tot_b or 0),
+                    float(max_r or 0.0),
+                ))
+
+            del_cur = cur.execute("DELETE FROM analytics_events WHERE day < ?", (cutoff_day,))
+            pruned = max(0, del_cur.rowcount or 0)
+            conn.commit()
+    except Exception as e:
+        logger.warning("rollup_and_prune_analytics error: %s", e)
+    return pruned
+
+
+def _summary_cutoff_day(days: int) -> Optional[str]:
+    if not days or days <= 0:
+        return None
+    if days == 1:
+        return _utc_day()
+    return _utc_day(time.time() - (int(days) - 1) * 86400)
+
+
+def get_analytics_summary(days: int = 1, db_path: str = None) -> Dict[str, Any]:
+    """Возвращает агрегированную статистику за период (1, 7, 30, 365 дней или 0=всё время)."""
+    cutoff_day = _summary_cutoff_day(days)
+    total_users_ever = 0
+    downloads_ok = 0
+    cache_hits = 0
+    errors = 0
+    total_bytes = 0
+    peak_ram_mb = 0.0
+    by_platform: Dict[str, int] = {}
+    by_mode: Dict[str, int] = {}
+    top_errors: List[Dict[str, Any]] = []
+    active_users_set_count = 0
+    archived_max_users = 0
+
+    try:
+        with get_db_connection(db_path) as conn:
+            cur = conn.cursor()
+            u_row = cur.execute("SELECT COUNT(*) FROM users").fetchone()
+            total_users_ever = int(u_row[0] or 0) if u_row else 0
+
+            if cutoff_day:
+                raw_days_rows = cur.execute(
+                    "SELECT DISTINCT day FROM analytics_events WHERE day >= ?",
+                    (cutoff_day,),
+                ).fetchall()
+                raw_where = "WHERE day >= ?"
+                raw_params = (cutoff_day,)
+                dm_where = "WHERE day >= ?"
+                dm_params = (cutoff_day,)
+            else:
+                raw_days_rows = cur.execute("SELECT DISTINCT day FROM analytics_events").fetchall()
+                raw_where = ""
+                raw_params = ()
+                dm_where = ""
+                dm_params = ()
+
+            raw_days = {str(r[0]) for r in raw_days_rows if r and r[0]}
+
+            # 1. Сырые события analytics_events
+            raw_agg = cur.execute(f"""
+                SELECT
+                    COALESCE(NULLIF(platform, ''), 'other'),
+                    COALESCE(NULLIF(mode, ''), 'pm'),
+                    status,
+                    event_type,
+                    COUNT(*),
+                    SUM(CASE WHEN size_bytes > 0 THEN size_bytes ELSE 0 END),
+                    MAX(COALESCE(ram_mb, 0))
+                FROM analytics_events
+                {raw_where}
+                GROUP BY COALESCE(NULLIF(platform, ''), 'other'), COALESCE(NULLIF(mode, ''), 'pm'), status, event_type
+            """, raw_params).fetchall()
+
+            dl_types = {"download", "inline", "music", "slideshow"}
+            for plat, mode, status, ev_type, cnt, s_bytes, max_r in raw_agg:
+                c_int = int(cnt or 0)
+                if float(max_r or 0.0) > peak_ram_mb:
+                    peak_ram_mb = float(max_r or 0.0)
+                total_bytes += int(s_bytes or 0)
+                if ev_type not in dl_types:
+                    continue
+                if status == "ok":
+                    downloads_ok += c_int
+                    by_platform[plat] = by_platform.get(plat, 0) + c_int
+                    by_mode[mode] = by_mode.get(mode, 0) + c_int
+                elif status == "cache_hit":
+                    cache_hits += c_int
+                    by_platform[plat] = by_platform.get(plat, 0) + c_int
+                    by_mode[mode] = by_mode.get(mode, 0) + c_int
+                elif status == "error":
+                    errors += c_int
+
+            if cutoff_day:
+                act_row = cur.execute(
+                    "SELECT COUNT(DISTINCT user_id) FROM analytics_events WHERE day >= ? AND user_id > 0",
+                    (cutoff_day,),
+                ).fetchone()
+                err_rows = cur.execute("""
+                    SELECT error_code, COUNT(*) AS cnt
+                    FROM analytics_events
+                    WHERE day >= ? AND status = 'error' AND error_code <> ''
+                    GROUP BY error_code
+                    ORDER BY cnt DESC
+                    LIMIT 5
+                """, (cutoff_day,)).fetchall()
+            else:
+                act_row = cur.execute(
+                    "SELECT COUNT(DISTINCT user_id) FROM analytics_events WHERE user_id > 0"
+                ).fetchone()
+                err_rows = cur.execute("""
+                    SELECT error_code, COUNT(*) AS cnt
+                    FROM analytics_events
+                    WHERE status = 'error' AND error_code <> ''
+                    GROUP BY error_code
+                    ORDER BY cnt DESC
+                    LIMIT 5
+                """).fetchall()
+
+            active_users_set_count = int(act_row[0] or 0) if act_row else 0
+            top_errors = [{"code": str(r[0]), "count": int(r[1] or 0)} for r in err_rows if r and r[0]]
+
+            # 2. Архивированные дни из daily_metrics (исключая дни, которые ещё есть в raw)
+            dm_rows = cur.execute(f"""
+                SELECT day, platform, total_ok, total_cache, total_err, unique_users, total_bytes, max_ram_mb
+                FROM daily_metrics
+                {dm_where}
+            """, dm_params).fetchall()
+
+            for day, plat, ok_c, cache_c, err_c, uniq_u, tot_b, max_r in dm_rows:
+                if str(day) in raw_days:
+                    continue
+                ok_i = int(ok_c or 0)
+                ca_i = int(cache_c or 0)
+                er_i = int(err_c or 0)
+                downloads_ok += ok_i
+                cache_hits += ca_i
+                errors += er_i
+                total_bytes += int(tot_b or 0)
+                if float(max_r or 0.0) > peak_ram_mb:
+                    peak_ram_mb = float(max_r or 0.0)
+                if ok_i + ca_i > 0:
+                    by_platform[plat] = by_platform.get(plat, 0) + ok_i + ca_i
+                if int(uniq_u or 0) > archived_max_users:
+                    archived_max_users = int(uniq_u or 0)
+    except Exception as e:
+        logger.warning("get_analytics_summary error: %s", e)
+
+    total_ok_or_cache = downloads_ok + cache_hits
+    total_requests = total_ok_or_cache + errors
+    cache_pct = round((cache_hits / total_ok_or_cache) * 100.0, 1) if total_ok_or_cache > 0 else 0.0
+
+    return {
+        "days": int(days),
+        "backend": get_storage_backend(db_path),
+        "total_users_ever": total_users_ever,
+        "active_users": max(active_users_set_count, archived_max_users),
+        "downloads_ok": downloads_ok,
+        "cache_hits": cache_hits,
+        "errors": errors,
+        "total_requests": total_requests,
+        "cache_hit_pct": cache_pct,
+        "total_mb": round(total_bytes / 1048576.0, 1),
+        "peak_ram_mb": round(peak_ram_mb, 1),
+        "by_platform": dict(sorted(by_platform.items(), key=lambda kv: kv[1], reverse=True)),
+        "by_mode": dict(sorted(by_mode.items(), key=lambda kv: kv[1], reverse=True)),
+        "top_errors": top_errors,
+    }
+
+
+def get_analytics_timeseries(period: str = "30d", db_path: str = None) -> List[Dict[str, Any]]:
+    """Возвращает временной ряд (24h, 7d, 30d, 1y, all) для графиков и экспорта CSV."""
+    p = (period or "30d").strip().lower()
+    now_dt = datetime.now(timezone.utc)
+    dl_types = {"download", "inline", "music", "slideshow"}
+
+    try:
+        with get_db_connection(db_path) as conn:
+            cur = conn.cursor()
+
+            if p == "24h":
+                start_ts = time.time() - 24 * 3600
+                rows = cur.execute("""
+                    SELECT ts, status, event_type, user_id, size_bytes, ram_mb
+                    FROM analytics_events
+                    WHERE ts >= ?
+                """, (start_ts,)).fetchall()
+                buckets: Dict[str, Dict[str, Any]] = {}
+                keys_order: List[str] = []
+                for h_off in range(23, -1, -1):
+                    dt = now_dt - timedelta(hours=h_off)
+                    k = dt.strftime("%Y-%m-%d %H")
+                    lbl = dt.strftime("%H:00")
+                    keys_order.append(k)
+                    buckets[k] = {"label": lbl, "ok": 0, "cache": 0, "err": 0, "users": set(), "bytes": 0, "peak_ram": 0.0}
+                for ts_v, status, ev_type, uid, sz_b, ram_v in rows:
+                    k = time.strftime("%Y-%m-%d %H", time.gmtime(float(ts_v)))
+                    if k not in buckets:
+                        continue
+                    b = buckets[k]
+                    if float(ram_v or 0.0) > b["peak_ram"]:
+                        b["peak_ram"] = float(ram_v or 0.0)
+                    if int(uid or 0) > 0:
+                        b["users"].add(int(uid))
+                    b["bytes"] += max(0, int(sz_b or 0))
+                    if ev_type in dl_types:
+                        if status == "ok":
+                            b["ok"] += 1
+                        elif status == "cache_hit":
+                            b["cache"] += 1
+                        elif status == "error":
+                            b["err"] += 1
+                return [
+                    {
+                        "label": buckets[k]["label"],
+                        "ok": buckets[k]["ok"],
+                        "cache": buckets[k]["cache"],
+                        "err": buckets[k]["err"],
+                        "users": len(buckets[k]["users"]),
+                        "mb": round(buckets[k]["bytes"] / 1048576.0, 2),
+                        "peak_ram": round(buckets[k]["peak_ram"], 1),
+                    }
+                    for k in keys_order
+                ]
+
+            if p in ("7d", "30d"):
+                span = 7 if p == "7d" else 30
+                cutoff_day = (now_dt - timedelta(days=span - 1)).strftime("%Y-%m-%d")
+                buckets_d: Dict[str, Dict[str, Any]] = {}
+                order_d: List[str] = []
+                for d_off in range(span - 1, -1, -1):
+                    dt = now_dt - timedelta(days=d_off)
+                    k = dt.strftime("%Y-%m-%d")
+                    order_d.append(k)
+                    buckets_d[k] = {
+                        "label": dt.strftime("%d.%m"),
+                        "ok": 0, "cache": 0, "err": 0, "users": 0, "bytes": 0, "peak_ram": 0.0,
+                    }
+
+                raw_days_present = set()
+                raw_rows = cur.execute("""
+                    SELECT
+                        day,
+                        SUM(CASE WHEN status = 'ok' AND event_type IN ('download','inline','music','slideshow') THEN 1 ELSE 0 END),
+                        SUM(CASE WHEN status = 'cache_hit' AND event_type IN ('download','inline','music','slideshow') THEN 1 ELSE 0 END),
+                        SUM(CASE WHEN status = 'error' AND event_type IN ('download','inline','music','slideshow') THEN 1 ELSE 0 END),
+                        COUNT(DISTINCT CASE WHEN user_id > 0 THEN user_id END),
+                        SUM(CASE WHEN size_bytes > 0 THEN size_bytes ELSE 0 END),
+                        MAX(COALESCE(ram_mb, 0))
+                    FROM analytics_events
+                    WHERE day >= ?
+                    GROUP BY day
+                """, (cutoff_day,)).fetchall()
+                for day, ok_c, ca_c, er_c, u_c, s_b, max_r in raw_rows:
+                    ds = str(day)
+                    raw_days_present.add(ds)
+                    if ds in buckets_d:
+                        b = buckets_d[ds]
+                        b["ok"] = int(ok_c or 0)
+                        b["cache"] = int(ca_c or 0)
+                        b["err"] = int(er_c or 0)
+                        b["users"] = int(u_c or 0)
+                        b["bytes"] = int(s_b or 0)
+                        b["peak_ram"] = float(max_r or 0.0)
+
+                dm_rows = cur.execute("""
+                    SELECT day, SUM(total_ok), SUM(total_cache), SUM(total_err), MAX(unique_users), SUM(total_bytes), MAX(max_ram_mb)
+                    FROM daily_metrics
+                    WHERE day >= ?
+                    GROUP BY day
+                """, (cutoff_day,)).fetchall()
+                for day, ok_c, ca_c, er_c, u_c, s_b, max_r in dm_rows:
+                    ds = str(day)
+                    if ds in raw_days_present or ds not in buckets_d:
+                        continue
+                    b = buckets_d[ds]
+                    b["ok"] = int(ok_c or 0)
+                    b["cache"] = int(ca_c or 0)
+                    b["err"] = int(er_c or 0)
+                    b["users"] = int(u_c or 0)
+                    b["bytes"] = int(s_b or 0)
+                    b["peak_ram"] = float(max_r or 0.0)
+
+                return [
+                    {
+                        "label": buckets_d[k]["label"],
+                        "ok": buckets_d[k]["ok"],
+                        "cache": buckets_d[k]["cache"],
+                        "err": buckets_d[k]["err"],
+                        "users": buckets_d[k]["users"],
+                        "mb": round(buckets_d[k]["bytes"] / 1048576.0, 2),
+                        "peak_ram": round(buckets_d[k]["peak_ram"], 1),
+                    }
+                    for k in order_d
+                ]
+
+            # 1y / all — помесячная агрегация YYYY-MM
+            buckets_m: Dict[str, Dict[str, Any]] = {}
+            if p == "1y":
+                y, m = now_dt.year, now_dt.month
+                months_order: List[str] = []
+                for _ in range(12):
+                    months_order.append(f"{y:04d}-{m:02d}")
+                    m -= 1
+                    if m == 0:
+                        m = 12
+                        y -= 1
+                months_order.reverse()
+                for mk in months_order:
+                    buckets_m[mk] = {"label": mk, "ok": 0, "cache": 0, "err": 0, "users": 0, "bytes": 0, "peak_ram": 0.0}
+
+            raw_days_present = set()
+            raw_day_rows = cur.execute("""
+                SELECT
+                    day,
+                    SUM(CASE WHEN status = 'ok' AND event_type IN ('download','inline','music','slideshow') THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN status = 'cache_hit' AND event_type IN ('download','inline','music','slideshow') THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN status = 'error' AND event_type IN ('download','inline','music','slideshow') THEN 1 ELSE 0 END),
+                    COUNT(DISTINCT CASE WHEN user_id > 0 THEN user_id END),
+                    SUM(CASE WHEN size_bytes > 0 THEN size_bytes ELSE 0 END),
+                    MAX(COALESCE(ram_mb, 0))
+                FROM analytics_events
+                GROUP BY day
+            """).fetchall()
+            for day, ok_c, ca_c, er_c, u_c, s_b, max_r in raw_day_rows:
+                ds = str(day)
+                raw_days_present.add(ds)
+                mk = ds[:7]
+                if p == "1y" and mk not in buckets_m:
+                    continue
+                b = buckets_m.setdefault(mk, {"label": mk, "ok": 0, "cache": 0, "err": 0, "users": 0, "bytes": 0, "peak_ram": 0.0})
+                b["ok"] += int(ok_c or 0)
+                b["cache"] += int(ca_c or 0)
+                b["err"] += int(er_c or 0)
+                b["users"] = max(b["users"], int(u_c or 0))
+                b["bytes"] += int(s_b or 0)
+                b["peak_ram"] = max(b["peak_ram"], float(max_r or 0.0))
+
+            dm_day_rows = cur.execute("""
+                SELECT day, SUM(total_ok), SUM(total_cache), SUM(total_err), MAX(unique_users), SUM(total_bytes), MAX(max_ram_mb)
+                FROM daily_metrics
+                GROUP BY day
+            """).fetchall()
+            for day, ok_c, ca_c, er_c, u_c, s_b, max_r in dm_day_rows:
+                ds = str(day)
+                if ds in raw_days_present:
+                    continue
+                mk = ds[:7]
+                if p == "1y" and mk not in buckets_m:
+                    continue
+                b = buckets_m.setdefault(mk, {"label": mk, "ok": 0, "cache": 0, "err": 0, "users": 0, "bytes": 0, "peak_ram": 0.0})
+                b["ok"] += int(ok_c or 0)
+                b["cache"] += int(ca_c or 0)
+                b["err"] += int(er_c or 0)
+                b["users"] = max(b["users"], int(u_c or 0))
+                b["bytes"] += int(s_b or 0)
+                b["peak_ram"] = max(b["peak_ram"], float(max_r or 0.0))
+
+            if not buckets_m:
+                cur_m = now_dt.strftime("%Y-%m")
+                buckets_m[cur_m] = {"label": cur_m, "ok": 0, "cache": 0, "err": 0, "users": 0, "bytes": 0, "peak_ram": 0.0}
+
+            return [
+                {
+                    "label": buckets_m[k]["label"],
+                    "ok": buckets_m[k]["ok"],
+                    "cache": buckets_m[k]["cache"],
+                    "err": buckets_m[k]["err"],
+                    "users": buckets_m[k]["users"],
+                    "mb": round(buckets_m[k]["bytes"] / 1048576.0, 2),
+                    "peak_ram": round(buckets_m[k]["peak_ram"], 1),
+                }
+                for k in sorted(buckets_m.keys())
+            ]
+    except Exception as e:
+        logger.warning("get_analytics_timeseries error: %s", e)
+        return []
+
+
+def get_recent_analytics_events(limit: int = 30, db_path: str = None) -> List[Dict[str, Any]]:
+    lim = max(1, min(100, int(limit or 30)))
+    try:
+        with get_db_connection(db_path) as conn:
+            rows = conn.execute("""
+                SELECT ts, user_id, event_type, platform, mode, status, duration_ms, size_bytes, ram_mb, error_code
+                FROM analytics_events
+                ORDER BY ts DESC
+                LIMIT ?
+            """, (lim,)).fetchall()
+        out = []
+        for ts_v, uid, ev_t, plat, mode, status, dur_ms, sz_b, ram_v, err_c in rows:
+            t_f = float(ts_v or 0)
+            out.append({
+                "ts": round(t_f, 1),
+                "time": time.strftime("%d.%m %H:%M:%S", time.localtime(t_f)) if t_f > 0 else "—",
+                "user_id": int(uid or 0),
+                "event_type": str(ev_t or ""),
+                "platform": str(plat or ""),
+                "mode": str(mode or ""),
+                "status": str(status or ""),
+                "duration_ms": int(dur_ms or 0),
+                "size_mb": round(int(sz_b or 0) / 1048576.0, 2),
+                "ram_mb": round(float(ram_v or 0.0), 1),
+                "error_code": str(err_c or ""),
+            })
+        return out
+    except Exception as e:
+        logger.warning("get_recent_analytics_events error: %s", e)
+        return []
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# 🔧 Настройки бота, сессии слайдшоу, кэш медиа и пользователи
+# ───────────────────────────────────────────────────────────────────────────
 
 def get_bot_setting(key: str, default: str = "", db_path: str = None) -> str:
     try:
@@ -243,9 +1101,23 @@ def save_slideshow_session_db(sid: str, data: dict, db_path: str = None):
     try:
         with get_db_connection(db_path) as conn:
             conn.execute("""
-                INSERT OR REPLACE INTO slideshow_sessions
+                INSERT INTO slideshow_sessions
                 (sid, url, platform, title, author, total, file_ids_json, photo_urls_json, music, music_info_json, chat_id, created_at, digg_count, comment_count)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(sid) DO UPDATE SET
+                    url = excluded.url,
+                    platform = excluded.platform,
+                    title = excluded.title,
+                    author = excluded.author,
+                    total = excluded.total,
+                    file_ids_json = excluded.file_ids_json,
+                    photo_urls_json = excluded.photo_urls_json,
+                    music = excluded.music,
+                    music_info_json = excluded.music_info_json,
+                    chat_id = excluded.chat_id,
+                    created_at = excluded.created_at,
+                    digg_count = excluded.digg_count,
+                    comment_count = excluded.comment_count
             """, (
                 sid,
                 data.get("original_url", ""),
@@ -395,10 +1267,14 @@ def save_dl_token(url: str, file_path: str = None, db_path: str = None) -> str:
         return ""
     token = str(uuid.uuid4()).replace("-", "")[:12]
     with get_db_connection(db_path) as conn:
-        conn.execute(
-            "INSERT OR REPLACE INTO dl_tokens (token, url, file_path) VALUES (?, ?, ?)",
-            (token, url, file_path),
-        )
+        conn.execute("""
+            INSERT INTO dl_tokens (token, url, file_path)
+            VALUES (?, ?, ?)
+            ON CONFLICT(token) DO UPDATE SET
+                url = excluded.url,
+                file_path = excluded.file_path,
+                created_at = CURRENT_TIMESTAMP
+        """, (token, url, file_path))
         conn.commit()
     return token
 

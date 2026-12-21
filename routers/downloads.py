@@ -12,6 +12,7 @@ import uuid
 import asyncio
 import logging
 
+import telemetry
 from aiogram import Router, F, types
 from aiogram.enums import ChatAction
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo, FSInputFile
@@ -167,6 +168,7 @@ async def process_video_download(message: types.Message, url: str):
             p_lines.append(f"📱 <b>Источник:</b> {plat_esc}\n✨ <i>Скачано через @duo_play_date_bot (мгновенно из кэша ⚡)</i>")
             try:
                 await message.answer_photo(photo=f_id, caption="\n\n".join(p_lines), reply_markup=None, parse_mode="HTML")
+                telemetry.emit_event("download", user_id=user_id, platform=cached.get("platform") or platform, mode="pm", status="cache_hit")
                 return
             except Exception as e:
                 logging.warning(f"Failed to send cached photo file_id {f_id}: {e}")
@@ -185,6 +187,7 @@ async def process_video_download(message: types.Message, url: str):
                     reply_markup=None,
                     parse_mode="HTML",
                 )
+                telemetry.emit_event("download", user_id=user_id, platform=cached.get("platform") or platform, mode="pm", status="cache_hit")
                 return
             except Exception as e:
                 logging.warning(f"Failed to send cached audio file_id {f_id}: {e}")
@@ -201,6 +204,7 @@ async def process_video_download(message: types.Message, url: str):
             v_lines.append(f"📱 <b>Источник:</b> {plat_esc}\n✨ <i>Скачано через @duo_play_date_bot без водяных знаков и рекламы (мгновенно из кэша ⚡)</i>")
             try:
                 await message.answer_video(video=f_id, caption="\n\n".join(v_lines), reply_markup=None, parse_mode="HTML")
+                telemetry.emit_event("download", user_id=user_id, platform=cached.get("platform") or platform, mode="pm", status="cache_hit")
                 return
             except Exception as e:
                 logging.warning(f"Failed to send cached video file_id {f_id}: {e}")
@@ -208,24 +212,29 @@ async def process_video_download(message: types.Message, url: str):
     is_vip = str(user_id) in a.ADMIN_IDS
     c_info = detect_content_info(clean_url)
     target_platform = c_info.get("platform") or detect_platform(clean_url) or "youtube"
+    is_heavy = target_platform in ("youtube", "spotify", "soundcloud", "music")
 
     if target_platform == "tiktok":
         sem, lock, counter_attr = a.TIKTOK_SEMAPHORE, a.tiktok_lock, "tiktok_waiting_count"
     elif target_platform == "instagram":
         sem, lock, counter_attr = a.INSTAGRAM_SEMAPHORE, a.instagram_lock, "instagram_waiting_count"
     elif target_platform in ("spotify", "soundcloud", "music"):
-        sem, lock, counter_attr = a.MUSIC_SEMAPHORE, a.music_lock, "music_waiting_count"
+        sem, lock, counter_attr = a.HEAVY_MEDIA_SEMAPHORE, a.music_lock, "music_waiting_count"
     else:
-        sem, lock, counter_attr = a.YOUTUBE_SEMAPHORE, a.youtube_lock, "youtube_waiting_count"
+        sem, lock, counter_attr = a.HEAVY_MEDIA_SEMAPHORE, a.youtube_lock, "youtube_waiting_count"
 
     p_label = c_info.get("label", "медиа")
     p_icon = c_info.get("icon", "⚡")
     status_msg = None
     queue_acquired = False
+    sem_held = False
     res = None
+    file_size = 0
+    t_start = time.monotonic()
+    dl_marked = False
 
     try:
-        if sem.locked() and not is_vip:
+        if sem.locked() and (is_heavy or not is_vip):
             async with lock:
                 pos = int(getattr(a, counter_attr, 0)) + 1
                 setattr(a, counter_attr, pos)
@@ -242,7 +251,7 @@ async def process_video_download(message: types.Message, url: str):
                 parse_mode="HTML",
             )
 
-        if is_vip:
+        if is_vip and not is_heavy:
             queue_acquired = True
             await a.safe_edit_status(
                 status_msg,
@@ -251,6 +260,7 @@ async def process_video_download(message: types.Message, url: str):
         else:
             await sem.acquire()
             queue_acquired = True
+            sem_held = True
             async with lock:
                 cur_cnt = int(getattr(a, counter_attr, 0))
                 if cur_cnt > 0:
@@ -260,6 +270,8 @@ async def process_video_download(message: types.Message, url: str):
                 f"{p_icon} <b>Загружаю {p_label}...</b>\n<code>[███░░░░░░░░░] 25%</code>\nПодключаюсь и начинаю скачивание...",
             )
 
+        telemetry.mark_download_start(f"pm:{target_platform}")
+        dl_marked = True
         progress_cb = a.create_progress_reporter(status_msg, c_info)
         res = await download_video(clean_url, user_id, progress_callback=progress_cb)
         if not res or not isinstance(res, dict):
@@ -322,6 +334,14 @@ async def process_video_download(message: types.Message, url: str):
                 pass
             if total_slides > 1:
                 a.track_background_task(preupload_slideshow_file_ids(sid))
+            telemetry.emit_event(
+                "slideshow",
+                user_id=user_id,
+                platform=plat_name,
+                mode="pm",
+                status="ok",
+                duration_ms=int((time.monotonic() - t_start) * 1000),
+            )
             return
 
         file_path = res.get("file_path")
@@ -403,6 +423,15 @@ async def process_video_download(message: types.Message, url: str):
                 await status_msg.delete()
             except Exception:
                 pass
+            telemetry.emit_event(
+                "download",
+                user_id=user_id,
+                platform=res.get("platform") or target_platform,
+                mode="pm",
+                status="ok",
+                duration_ms=int((time.monotonic() - t_start) * 1000),
+                size_bytes=file_size,
+            )
             return
 
         # Валидация по сигнатурам: не даём видео уйти как photo, а Reels — как картинка
@@ -451,6 +480,15 @@ async def process_video_download(message: types.Message, url: str):
                 await status_msg.delete()
             except Exception:
                 pass
+            telemetry.emit_event(
+                "download",
+                user_id=user_id,
+                platform=res.get("platform") or target_platform,
+                mode="pm",
+                status="ok",
+                duration_ms=int((time.monotonic() - t_start) * 1000),
+                size_bytes=file_size,
+            )
             return
 
         # Проверка размера Telegram Bot API 50 МБ
@@ -563,9 +601,27 @@ async def process_video_download(message: types.Message, url: str):
             await status_msg.delete()
         except Exception:
             pass
+        telemetry.emit_event(
+            "download",
+            user_id=user_id,
+            platform=res.get("platform") or target_platform,
+            mode="pm",
+            status="ok",
+            duration_ms=int((time.monotonic() - t_start) * 1000),
+            size_bytes=file_size,
+        )
 
     except Exception as e:
         a.record_error("process_video_download", e, clean_url)
+        telemetry.emit_event(
+            "download",
+            user_id=user_id,
+            platform=target_platform,
+            mode="pm",
+            status="error",
+            duration_ms=int((time.monotonic() - t_start) * 1000),
+            error_code=str(e)[:80],
+        )
         logging.error(f"Download processing failed for {clean_url}: {e}", exc_info=True)
         msg = format_friendly_error(e, platform=target_platform)
         edited = await a.safe_edit_status(status_msg, msg) if status_msg else False
@@ -575,7 +631,9 @@ async def process_video_download(message: types.Message, url: str):
             except Exception:
                 pass
     finally:
-        if queue_acquired and not is_vip:
+        if dl_marked:
+            telemetry.mark_download_end()
+        if sem_held:
             sem.release()
         if res and isinstance(res, dict) and not res.get("is_album"):
             for k in ("file_path", "thumbnail_path"):
@@ -585,6 +643,8 @@ async def process_video_download(message: types.Message, url: str):
                         os.remove(fp)
                     except Exception as del_err:
                         logging.warning(f"Could not remove temp file {fp}: {del_err}")
+        if file_size >= 5 * 1024 * 1024 or is_heavy:
+            telemetry.reclaim_memory(f"pm_{target_platform}")
 
 
 @router.message(F.text | F.caption)

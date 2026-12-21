@@ -31,13 +31,14 @@ def app() -> Any:
     return _bot_mod
 
 
-from . import admin, webapp_api, slideshow, music, inline, downloads  # noqa: E402
+from . import admin, monitoring, webapp_api, slideshow, music, inline, downloads  # noqa: E402
 
 __all__ = [
     "set_app_module",
     "app",
     "setup_all_routers",
     "admin",
+    "monitoring",
     "webapp_api",
     "slideshow",
     "music",
@@ -49,10 +50,11 @@ __all__ = [
 def setup_all_routers(dp) -> None:
     """Подключает все изолированные роутеры к Dispatcher в правильном приоритете."""
     dp.include_router(admin.router)
+    dp.include_router(monitoring.router)
     dp.include_router(webapp_api.router)
     dp.include_router(slideshow.router)
     dp.include_router(music.router)
     dp.include_router(inline.router)
     # downloads.router содержит catch-all F.text | F.caption — подключается ПОСЛЕДНИМ
     dp.include_router(downloads.router)
-    logger.info("🧩 Все модульные роутеры подключены: admin, webapp_api, slideshow, music, inline, downloads")
+    logger.info("🧩 Все модульные роутеры подключены: admin, monitoring, webapp_api, slideshow, music, inline, downloads")
