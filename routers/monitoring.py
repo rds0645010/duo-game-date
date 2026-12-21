@@ -136,13 +136,15 @@ def render_admin_overview_text(days: int = 1, notice: str = "") -> str:
     if st_db.get("fallback_error"):
         db_warn = "\n⚠️ <i>Postgres недоступен — активен fallback на SQLite</i>"
 
+    cache_note = f" (кэш ОС: {mem['cache_mb']:.0f} МБ)" if mem.get("cache_mb", 0) > 0 else ""
+
     return (
         f"{header}"
         f"📊 <b>ПАНЕЛЬ МОНИТОРИНГА DUO</b>\n"
         f"━━━━━━━━━━━━━━━━━━━\n"
         f"{ram_emoji} <b>RAM:</b> <code>[{_ram_bar(mem['pct'])}]</code> "
         f"<b>{mem['container_mb']:.0f} / {mem['limit_mb']:.0f} МБ</b> ({mem['pct']:.0f}%)\n"
-        f"└ Python: {mem['python_mb']:.0f} МБ • WARP: {mem['warp_mb']:.0f} МБ • Пик: {mem['peak_mb']:.0f} МБ\n"
+        f"└ Python: {mem['python_mb']:.0f} МБ • WARP: {mem['warp_mb']:.0f} МБ • Пик: {mem['peak_mb']:.0f} МБ{cache_note}\n"
         f"⏱ <b>Аптайм:</b> {_fmt_uptime(mem['uptime_sec'])} • Активных: <b>{mem['active_downloads']}</b>\n"
         f"🌐 <b>WARP:</b> {warp_txt} • <b>YT:</b> {yt_txt}\n"
         f"🗄 <b>БД:</b> {_backend_label(st_db['backend'])}{db_warn}\n\n"

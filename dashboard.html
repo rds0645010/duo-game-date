@@ -664,6 +664,10 @@
             <div id="ram-peak" class="meta-value">—</div>
           </div>
           <div class="meta-box">
+            <div class="meta-label">Кэш ОС (свободно)</div>
+            <div id="ram-cache" class="meta-value">—</div>
+          </div>
+          <div class="meta-box">
             <div class="meta-label">Активных загрузок</div>
             <div id="ram-active" class="meta-value">—</div>
           </div>
@@ -924,6 +928,7 @@
         el("ram-python").textContent = (mem.python_mb || 0) + " МБ";
         el("ram-warp").textContent = (mem.warp_mb || 0) + " МБ";
         el("ram-peak").textContent = (mem.peak_mb || 0) + " МБ";
+        el("ram-cache").textContent = (mem.cache_mb || 0) + " МБ";
         el("ram-active").textContent = String(mem.active_downloads || 0);
         el("meta-uptime").textContent = fmtUptime(mem.uptime_sec || 0);
         el("server-clock").textContent = "Обновлено: " + (data.server_time || "—");

@@ -35,6 +35,7 @@ _ALERT_COOLDOWN_SEC = 15 * 60
 
 _LOG_BUFFER: Deque[Dict[str, Any]] = deque(maxlen=300)
 _LOG_HANDLER_INSTALLED = False
+_MEMORY_TUNED = False
 
 _BOT_TOKEN_CACHE = ""
 _DB_CRED_RE = re.compile(r"(postgres(?:ql)?://)([^:@/\s]+):([^@/\s]+)@", re.IGNORECASE)
@@ -135,8 +136,28 @@ def _read_int_file(path: str) -> Optional[int]:
         return None
 
 
-def _read_cgroup_memory_mb() -> tuple[Optional[float], Optional[float]]:
-    """Читает текущее и максимальное потребление RAM контейнера из Linux cgroup v2 / v1."""
+def _read_key_value_int_file(path: str) -> Dict[str, int]:
+    """Читает файл формата 'key value' (например, cgroup memory.stat)."""
+    out: Dict[str, int] = {}
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) == 2:
+                    try:
+                        out[parts[0]] = int(parts[1])
+                    except ValueError:
+                        pass
+    except Exception:
+        pass
+    return out
+
+
+def _read_cgroup_memory_mb() -> tuple[Optional[float], Optional[float], float, float]:
+    """
+    Читает рабочий набор RAM контейнера (memory.current - inactive_file) из Linux cgroup v2 / v1.
+    Возвращает: (working_set_mb, limit_mb, cache_mb, raw_total_mb).
+    """
     cur_v2 = _read_int_file("/sys/fs/cgroup/memory.current")
     if cur_v2 is not None and cur_v2 > 0:
         max_v2 = _read_int_file("/sys/fs/cgroup/memory.max")
@@ -145,7 +166,16 @@ def _read_cgroup_memory_mb() -> tuple[Optional[float], Optional[float]]:
             cand = max_v2 / 1048576.0
             if 64.0 <= cand <= 8192.0:
                 limit_mb = round(cand, 1)
-        return round(cur_v2 / 1048576.0, 1), limit_mb
+        stat = _read_key_value_int_file("/sys/fs/cgroup/memory.stat")
+        inactive_file = stat.get("inactive_file", 0)
+        file_cache = stat.get("file", inactive_file)
+        working_set_bytes = max(0, cur_v2 - inactive_file)
+        return (
+            round(working_set_bytes / 1048576.0, 1),
+            limit_mb,
+            round(file_cache / 1048576.0, 1),
+            round(cur_v2 / 1048576.0, 1),
+        )
 
     cur_v1 = _read_int_file("/sys/fs/cgroup/memory/memory.usage_in_bytes")
     if cur_v1 is not None and cur_v1 > 0:
@@ -155,9 +185,18 @@ def _read_cgroup_memory_mb() -> tuple[Optional[float], Optional[float]]:
             cand = max_v1 / 1048576.0
             if 64.0 <= cand <= 8192.0:
                 limit_mb = round(cand, 1)
-        return round(cur_v1 / 1048576.0, 1), limit_mb
+        stat = _read_key_value_int_file("/sys/fs/cgroup/memory/memory.stat")
+        inactive_file = stat.get("total_inactive_file", stat.get("inactive_file", 0))
+        file_cache = stat.get("total_cache", stat.get("cache", inactive_file))
+        working_set_bytes = max(0, cur_v1 - inactive_file)
+        return (
+            round(working_set_bytes / 1048576.0, 1),
+            limit_mb,
+            round(file_cache / 1048576.0, 1),
+            round(cur_v1 / 1048576.0, 1),
+        )
 
-    return None, None
+    return None, None, 0.0, 0.0
 
 
 def _read_python_rss_mb() -> float:
@@ -187,14 +226,46 @@ def _read_python_rss_mb() -> float:
                     ("PeakPagefileUsage", ctypes.c_size_t),
                 ]
 
+            k32 = ctypes.windll.kernel32
+            k32.GetCurrentProcess.restype = ctypes.c_void_p
+            psapi = ctypes.windll.psapi
+            psapi.GetProcessMemoryInfo.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(PROCESS_MEMORY_COUNTERS),
+                ctypes.c_ulong,
+            ]
+            psapi.GetProcessMemoryInfo.restype = ctypes.c_int
+
             pmc = PROCESS_MEMORY_COUNTERS()
             pmc.cb = ctypes.sizeof(PROCESS_MEMORY_COUNTERS)
-            handle = ctypes.windll.kernel32.GetCurrentProcess()
-            if ctypes.windll.psapi.GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb):
+            handle = k32.GetCurrentProcess()
+            if psapi.GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb):
                 return round(pmc.WorkingSetSize / 1048576.0, 1)
         except Exception:
             pass
     return 0.0
+
+
+def tune_process_memory() -> None:
+    """
+    Безопасная оптимизация памяти до импорта тяжёлых библиотек:
+    - На Linux ограничивает число арен glibc (M_ARENA_MAX=2) и пороги trim/mmap.
+    - Ограничивает V8-кучу Node.js (yt-dlp-ejs) через NODE_OPTIONS.
+    """
+    global _MEMORY_TUNED
+    if _MEMORY_TUNED:
+        return
+    _MEMORY_TUNED = True
+
+    os.environ.setdefault("NODE_OPTIONS", "--max-old-space-size=96")
+    if sys.platform.startswith("linux"):
+        try:
+            libc = ctypes.CDLL("libc.so.6")
+            libc.mallopt(-8, 2)      # M_ARENA_MAX = 2
+            libc.mallopt(-1, 65536)  # M_TRIM_THRESHOLD = 64 КБ
+            libc.mallopt(-3, 65536)  # M_MMAP_THRESHOLD = 64 КБ
+        except Exception:
+            pass
 
 
 def _read_warp_rss_mb() -> float:
@@ -207,13 +278,14 @@ def _read_warp_rss_mb() -> float:
 
 
 def get_memory_stats() -> Dict[str, Any]:
-    """Возвращает текущие метрики памяти, пик, аптайм и число активных загрузок."""
+    """Возвращает рабочие метрики памяти (без освобождаемого кэша ОС), пик и аптайм."""
     global _PEAK_RAM_MB
     python_mb = _read_python_rss_mb()
     warp_mb = _read_warp_rss_mb()
-    cg_cur, cg_limit = _read_cgroup_memory_mb()
+    cg_ws, cg_limit, cg_cache, cg_raw = _read_cgroup_memory_mb()
 
-    container_mb = cg_cur if cg_cur is not None else round(python_mb + warp_mb, 1)
+    rss_sum = round(python_mb + warp_mb, 1)
+    container_mb = max(cg_ws, rss_sum) if cg_ws is not None else rss_sum
     limit_mb = cg_limit if cg_limit is not None else 512.0
     if container_mb > _PEAK_RAM_MB:
         _PEAK_RAM_MB = container_mb
@@ -223,13 +295,15 @@ def get_memory_stats() -> Dict[str, Any]:
         "container_mb": round(container_mb, 1),
         "python_mb": round(python_mb, 1),
         "warp_mb": round(warp_mb, 1),
+        "cache_mb": round(cg_cache, 1),
+        "raw_cgroup_mb": round(cg_raw, 1),
         "limit_mb": round(limit_mb, 1),
         "pct": pct,
         "peak_mb": round(_PEAK_RAM_MB, 1),
         "uptime_sec": int(max(0, time.time() - _START_TS)),
         "active_downloads": int(_ACTIVE_DOWNLOADS),
         "last_heavy_op": _LAST_HEAVY_OP,
-        "source": "cgroup" if cg_cur is not None else "rss",
+        "source": "cgroup_ws" if cg_ws is not None else "rss",
     }
 
 

@@ -12,6 +12,11 @@ import asyncio
 import html
 import time
 from typing import Optional
+
+# Настройка памяти glibc/Node.js ДО импорта тяжёлых библиотек (aiogram, aiohttp, yt-dlp)
+import telemetry
+telemetry.tune_process_memory()
+
 import aiohttp
 from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, types
@@ -35,7 +40,6 @@ import warp_proxy
 import music_service
 import db
 import http_pool
-import telemetry
 import routers
 
 load_dotenv()
@@ -680,6 +684,7 @@ def _safe_remove(path: Optional[str]):
 # ==========================================
 routers.set_app_module(sys.modules[__name__])
 routers.setup_all_routers(dp)
+telemetry.reclaim_memory("startup")
 
 # Реэкспорт функций модулей для обратной совместимости (тесты и прямые импорты)
 from routers.admin import (  # noqa: E402
@@ -849,6 +854,10 @@ async def keep_alive_ping():
 
 async def main():
     from aiohttp import web
+    from concurrent.futures import ThreadPoolExecutor
+
+    # Ограничиваем пул потоков asyncio.to_thread для экономии RAM на многоядерных хостах Render
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=4))
 
     if not BOT_TOKEN or BOT_TOKEN == "YOUR_BOT_TOKEN_HERE":
         print("⚠️ ВНИМАНИЕ: BOT_TOKEN не указан в .env файле!")

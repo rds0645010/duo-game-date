@@ -438,12 +438,18 @@ class WarpProxy:
                     ]
 
                 logger.info("Запускаю WARP-прокси (%s): порт %s", transport, port)
+                warp_env = {
+                    **os.environ,
+                    "GOMEMLIMIT": os.getenv("WARP_GOMEMLIMIT", "24MiB"),
+                    "GOGC": os.getenv("WARP_GOGC", "50"),
+                }
                 self._proc = await asyncio.create_subprocess_exec(
                     *cmd,
                     stdin=asyncio.subprocess.DEVNULL,
                     stdout=self._log_file or asyncio.subprocess.DEVNULL,
                     stderr=self._log_file or asyncio.subprocess.DEVNULL,
                     start_new_session=(os.name != "nt"),
+                    env=warp_env,
                 )
                 self._port = port
 
