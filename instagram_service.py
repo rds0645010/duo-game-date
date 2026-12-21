@@ -101,9 +101,7 @@ async def _resolve_instagram_share_url(url: str, proxy: Optional[str] = None) ->
     """Разворачивает /share/... ссылки Instagram через редирект до канонического /reel/ или /p/ URL."""
     if "/share/" not in (url or "").lower():
         return url
-    attempts = [None]
-    if proxy and proxy not in attempts:
-        attempts.append(proxy)
+    attempts = [proxy, None] if proxy else [None]
     try:
         session = await http_pool.get_http_session()
         for p in attempts:
@@ -113,7 +111,7 @@ async def _resolve_instagram_share_url(url: str, proxy: Optional[str] = None) ->
                     allow_redirects=True,
                     headers=EMBED_HEADERS,
                     proxy=p,
-                    timeout=aiohttp.ClientTimeout(total=5.0),
+                    timeout=aiohttp.ClientTimeout(total=3.5),
                 ) as resp:
                     target = str(resp.url)
                     if extract_shortcode(target):
@@ -637,6 +635,104 @@ async def _download_from_instagram_meta(
     return None
 
 
+def _validate_reel_mp4(dest: str, is_valid_mp4_func=None) -> bool:
+    if not dest or not os.path.exists(dest):
+        return False
+    size = os.path.getsize(dest)
+    if size <= 0 or size > 50 * 1024 * 1024:
+        return False
+    if is_valid_mp4_func:
+        try:
+            return bool(is_valid_mp4_func(dest, allow_audio=False))
+        except TypeError:
+            return bool(is_valid_mp4_func(dest))
+    try:
+        import downloader
+        return bool(downloader.is_valid_mp4_file(dest, allow_audio=False))
+    except Exception:
+        return size > 2000
+
+
+async def _try_fast_reel_embed(
+    shortcode: str,
+    output_prefix: str,
+    clean_url: str,
+    warp_proxy_url: str,
+    download_file_func,
+    is_valid_mp4_func=None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Быстрый один запрос к публичному /reel/<shortcode>/embed/captioned/ через уже поднятый WARP.
+    Возвращает только валидный MP4 (фото для Reels строго запрещены), иначе None для перехода к yt-dlp.
+    """
+    if not (shortcode and warp_proxy_url and download_file_func):
+        return None
+    embed_url = f"https://www.instagram.com/reel/{shortcode}/embed/captioned/"
+    dest = f"{output_prefix}.mp4"
+    try:
+        session = await http_pool.get_http_session()
+        async with session.get(
+            embed_url,
+            headers=EMBED_HEADERS,
+            proxy=warp_proxy_url,
+            timeout=aiohttp.ClientTimeout(total=2.5),
+        ) as resp:
+            if resp.status != 200:
+                return None
+            html_text = await resp.text()
+        video_urls = _extract_embed_video_urls(html_text)
+        if not video_urls:
+            return None
+
+        import html as py_html
+        author = ""
+        owner_match = re.search(r'"username":\s*"([^"]+)"', html_text)
+        if owner_match:
+            author = py_html.unescape(owner_match.group(1)).strip()
+
+        title = ""
+        cap_match = re.search(r'class="Caption"[^>]*>.*?<div[^>]*>([^<]+)<', html_text, re.DOTALL)
+        if cap_match:
+            title = py_html.unescape(cap_match.group(1)).strip()
+
+        m_track = None
+        m_artist = None
+        music_match = re.search(r'"music_asset_info":\s*\{[^}]*"title":\s*"([^"]+)"[^}]*"display_artist":\s*"([^"]+)"', html_text)
+        if music_match:
+            m_track = py_html.unescape(music_match.group(1)).strip()
+            m_artist = py_html.unescape(music_match.group(2)).strip()
+        else:
+            orig_sound_match = re.search(r'"original_sound_info":\s*\{[^}]*"original_audio_title":\s*"([^"]+)"', html_text)
+            if orig_sound_match:
+                m_track = py_html.unescape(orig_sound_match.group(1)).strip()
+
+        await download_file_func(video_urls[0], dest, proxy=warp_proxy_url)
+        if _validate_reel_mp4(dest, is_valid_mp4_func):
+            size = os.path.getsize(dest)
+            logger.info(f"⚡ [Instagram] Reel получен fast-embed через WARP ({size / 1048576:.1f} МБ)")
+            return {
+                "file_path": dest,
+                "platform": "instagram",
+                "title": title or "Instagram Reels",
+                "author": author or "Instagram",
+                "filesize": size,
+                "digg_count": 0,
+                "comment_count": 0,
+                "share_count": 0,
+                "music": m_track,
+                "music_info": {"title": m_track, "author": m_artist or ""} if m_track else None,
+                "original_url": clean_url,
+            }
+    except Exception as e:
+        logger.debug(f"[Instagram] Fast reel embed skipped: {e}")
+    if os.path.exists(dest):
+        try:
+            os.remove(dest)
+        except OSError:
+            pass
+    return None
+
+
 async def download_instagram(
     clean_url: str,
     output_prefix: Optional[str] = None,
@@ -659,12 +755,13 @@ async def download_instagram(
         output_prefix = os.path.join(tempfile.gettempdir(), f"ig_{uuid.uuid4().hex[:8]}")
     loop = asyncio.get_running_loop()
 
-    # Instagram идёт напрямую; WARP используем только как запасной вариант, если он уже запущен (не ждём его старта)
+    # Используем уже поднятый WARP первым (не вызываем ensure_ready!), direct оставляем как резервный fallback
     warp_proxy_url = warp_proxy_module.warp.proxy_url if (warp_proxy_module and hasattr(warp_proxy_module, "warp")) else None
 
     # 0. Разворачиваем /share/... ссылки до канонического /reel/ или /p/
     clean_url = await _resolve_instagram_share_url(clean_url, proxy=warp_proxy_url)
     is_reel = is_reel_url(clean_url)
+    shortcode = extract_shortcode(clean_url)
 
     cookie_file = None
     try:
@@ -673,9 +770,20 @@ async def download_instagram(
     except Exception:
         pass
 
-    strategies = [("direct", "")]
-    if warp_proxy_url:
-        strategies.append(("warp", warp_proxy_url))
+    strategies = [("warp", warp_proxy_url), ("direct", "")] if warp_proxy_url else [("direct", "")]
+
+    # 0b. Быстрый путь для публичных Reels: 1 запрос к embed через готовый WARP (без фото-фолбэка)
+    if is_reel and shortcode and download_file_func and warp_proxy_url:
+        fast_res = await _try_fast_reel_embed(
+            shortcode,
+            output_prefix,
+            clean_url,
+            warp_proxy_url,
+            download_file_func,
+            is_valid_mp4_func=is_valid_mp4_func,
+        )
+        if fast_res:
+            return fast_res
 
     last_error = None
     no_video = False
@@ -706,7 +814,7 @@ async def download_instagram(
         nonlocal last_error, no_video
         for strategy_name, strategy_proxy in strategies:
             try:
-                socket_timeout = 8 if strategy_name == "direct" else 10
+                socket_timeout = 7
                 res = await asyncio.to_thread(
                     ytdlp_sync_func,
                     clean_url,
@@ -784,8 +892,11 @@ async def download_instagram(
 
     anon_error = last_error
 
+    anon_err_l = str(anon_error or "").lower()
+    is_permanently_missing = any(k in anon_err_l for k in ("not found", "404", "removed", "deleted"))
+
     # 2b. Если анонимно не отдали (18+, login wall, закрытый пост) и есть cookies — пробуем с cookies
-    if cookie_file and not no_video:
+    if cookie_file and not no_video and not is_permanently_missing:
         logger.info("[Instagram] Анонимно не удалось, пробую yt-dlp с cookies (для 18+/закрытых постов)...")
         yt_cookie_res = await _run_ytdlp_pass(True)
         if yt_cookie_res:
@@ -794,8 +905,8 @@ async def download_instagram(
             # Сохраняем исходную причину (например 18+ / login_required), если cookies протухли с HTTP 400
             last_error = anon_error
 
-    # 3. Если это НЕ Reel (обычный пост /p/) — пробуем метаданные для фото/карусели
-    if not is_reel:
+    # 3. Если это НЕ Reel (обычный пост /p/) и есть cookies — пробуем метаданные для фото/карусели
+    if not is_reel and cookie_file:
         for strategy_name, strategy_proxy in strategies:
             try:
                 info = await asyncio.to_thread(_extract_instagram_metadata_sync, clean_url, strategy_proxy, cookie_file)
@@ -861,7 +972,7 @@ def _fetch_embed_html_cffi(embed_url: str, proxy_url: Optional[str] = None) -> O
             headers=EMBED_HEADERS,
             impersonate="chrome",
             proxies=proxies,
-            timeout=6,
+            timeout=4,
         )
         if resp.status_code == 200 and resp.text:
             return resp.text
@@ -893,6 +1004,7 @@ async def _try_download_instagram_embed_media(
     detected_video_post = False
 
     session = await http_pool.get_http_session()
+    cffi_reel_tried = False
     if True:
         for embed_url in embed_urls:
             # Сначала с прокси (если есть), затем напрямую при неудаче
@@ -906,7 +1018,7 @@ async def _try_download_instagram_embed_media(
                         embed_url,
                         headers=EMBED_HEADERS,
                         proxy=cur_proxy,
-                        timeout=aiohttp.ClientTimeout(total=4)
+                        timeout=aiohttp.ClientTimeout(total=3)
                     ) as resp:
                         if resp.status == 200:
                             html_text = await resp.text()
@@ -948,7 +1060,9 @@ async def _try_download_instagram_embed_media(
                                 break
                 except Exception as e:
                     logger.debug(f"Embed HTML fetch error for {embed_url} (proxy={cur_proxy}): {e}")
-            if not direct_video_urls:
+            if not direct_video_urls and not (not allow_photo and cffi_reel_tried and "/p/" in embed_url):
+                if "/reel/" in embed_url:
+                    cffi_reel_tried = True
                 cffi_html = await asyncio.to_thread(_fetch_embed_html_cffi, embed_url, proxy_url)
                 if cffi_html:
                     if _embed_html_looks_like_video(cffi_html):

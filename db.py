@@ -13,6 +13,7 @@ import uuid
 import asyncio
 import logging
 import os
+import queue
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -161,17 +162,104 @@ class _PgConnAdapter:
         self._conn.close()
 
 
+_PG_POOL_MAXSIZE = 3
+_PG_POOL_IDLE_TTL = 210.0
+_PG_POOL_PING_AFTER = 45.0
+_PG_POOL: "queue.LifoQueue" = queue.LifoQueue(maxsize=_PG_POOL_MAXSIZE)
+
+
+def _safe_close_pg_conn(conn) -> None:
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+def _pg_tx_status(conn) -> Optional[int]:
+    try:
+        info = getattr(conn, "info", None)
+        if info is not None:
+            return int(info.transaction_status)
+    except Exception:
+        return None
+    return None
+
+
+def _acquire_pg_conn(pg):
+    """Берёт живое TLS-соединение из LIFO-пула или открывает новое к Neon."""
+    now = time.monotonic()
+    while True:
+        try:
+            conn, last_used = _PG_POOL.get_nowait()
+        except queue.Empty:
+            break
+        if getattr(conn, "closed", False) or getattr(conn, "broken", False):
+            _safe_close_pg_conn(conn)
+            continue
+        idle = now - last_used
+        if idle > _PG_POOL_IDLE_TTL:
+            _safe_close_pg_conn(conn)
+            continue
+        if idle > _PG_POOL_PING_AFTER:
+            try:
+                cur = conn.cursor()
+                cur.execute("SELECT 1")
+                cur.fetchone()
+                conn.rollback()
+            except Exception:
+                _safe_close_pg_conn(conn)
+                continue
+        return conn
+    return pg.connect(get_database_url(), connect_timeout=10)
+
+
+def _release_pg_conn(conn, broken: bool = False) -> None:
+    if conn is None:
+        return
+    if broken or getattr(conn, "closed", False) or getattr(conn, "broken", False):
+        _safe_close_pg_conn(conn)
+        return
+    tx_status = _pg_tx_status(conn)
+    if tx_status == 4:  # UNKNOWN
+        _safe_close_pg_conn(conn)
+        return
+    if tx_status in (1, 2, 3):  # ACTIVE / INTRANS / INERROR
+        try:
+            conn.rollback()
+        except Exception:
+            _safe_close_pg_conn(conn)
+            return
+    try:
+        _PG_POOL.put_nowait((conn, time.monotonic()))
+    except queue.Full:
+        _safe_close_pg_conn(conn)
+
+
+def close_pg_pool() -> None:
+    """Закрывает все простаивающие соединения пула PostgreSQL при остановке бота."""
+    while True:
+        try:
+            conn, _ = _PG_POOL.get_nowait()
+        except queue.Empty:
+            break
+        _safe_close_pg_conn(conn)
+
+
 @contextmanager
 def get_db_connection(db_path: str = None):
-    """Открывает соединение к Neon PostgreSQL или SQLite (с busy_timeout=5000)."""
+    """Открывает соединение из пула Neon PostgreSQL или SQLite (с busy_timeout=5000)."""
     if is_postgres(db_path):
         pg = _load_psycopg()
-        conn = pg.connect(get_database_url(), connect_timeout=10)
+        conn = _acquire_pg_conn(pg)
         adapter = _PgConnAdapter(conn)
+        broken = False
         try:
             yield adapter
+        except Exception:
+            broken = True
+            raise
         finally:
-            adapter.close()
+            _release_pg_conn(conn, broken=broken)
     else:
         conn = sqlite3.connect(db_path or DB_PATH, timeout=5.0)
         try:

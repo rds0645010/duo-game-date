@@ -623,7 +623,7 @@ def _download_ytdlp_sync(
                 f"best"
             )
         if socket_timeout == 25:
-            socket_timeout = 10
+            socket_timeout = 7
     elif has_ffmpeg:
         max_mb = max(10, int(max_size_bytes / (1024 * 1024)) - 4)
         format_spec = (
@@ -657,8 +657,8 @@ def _download_ytdlp_sync(
         'max_filesize': max_size_bytes,
         'geo_bypass': True,
         'nocheckcertificate': True,
-        'retries': 0 if (plat == "instagram" and not proxy) else 2,
-        'fragment_retries': 2,
+        'retries': 0 if plat == "instagram" else 2,
+        'fragment_retries': 1 if plat == "instagram" else 2,
         'socket_timeout': socket_timeout,
         'concurrent_fragment_downloads': 2,
         'buffersize': 256 * 1024,
@@ -678,7 +678,10 @@ def _download_ytdlp_sync(
         def _ytdlp_progress_hook(d):
             try:
                 st = d.get('status')
+                info_d = d.get('info_dict') or {}
                 if st == 'downloading':
+                    if (not audio_only) and info_d.get('vcodec') == 'none' and info_d.get('acodec') not in (None, 'none'):
+                        return
                     dl = d.get('downloaded_bytes') or 0
                     tot = d.get('total_bytes') or d.get('total_bytes_estimate') or 0
                     spd = d.get('speed') or 0
@@ -689,10 +692,17 @@ def _download_ytdlp_sync(
                             event_loop
                         )
                 elif st == 'finished':
-                    asyncio.run_coroutine_threadsafe(
-                        progress_callback(-1, -1, 0, 0),
-                        event_loop
+                    fname = os.path.basename(str(d.get('filename') or ""))
+                    is_dash_part = (
+                        info_d.get('acodec') == 'none'
+                        or info_d.get('vcodec') == 'none'
+                        or bool(re.search(r'\.f[A-Za-z0-9_-]+\.', fname))
                     )
+                    if not is_dash_part:
+                        asyncio.run_coroutine_threadsafe(
+                            progress_callback(-1, -1, 0, 0),
+                            event_loop
+                        )
             except Exception:
                 pass
         ydl_opts['progress_hooks'] = [_ytdlp_progress_hook]

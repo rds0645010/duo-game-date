@@ -925,6 +925,7 @@ async def main():
         for t in (keepalive_task, janitor_task, watchdog_task):
             t.cancel()
         await http_pool.close_http_session()
+        db.close_pg_pool()
         await runner.cleanup()
         if bot:
             await bot.session.close()
