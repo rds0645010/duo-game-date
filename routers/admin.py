@@ -202,12 +202,115 @@ async def handle_cookies_command(message: types.Message):
         )
 
 
+@router.message(Command("yt_cookies"))
+async def handle_yt_cookies_command(message: types.Message):
+    a = _app()
+    user_id = message.from_user.id if message.from_user else 0
+    if not a.is_bot_admin(user_id):
+        await message.answer(a.admin_denied_text(user_id), parse_mode="HTML")
+        return
+
+    text = (message.text or "").strip()
+    parts = text.split(maxsplit=1)
+    if len(parts) > 1:
+        cookie_val = parts[1].strip()
+        a.set_bot_setting("youtube_cookies", cookie_val)
+        os.environ["YOUTUBE_COOKIES"] = cookie_val
+        try:
+            from downloader import setup_cookies_file
+            cf = setup_cookies_file("youtube")
+        except Exception:
+            cf = None
+        if not cf:
+            await message.answer(
+                "⚠️ <b>Строка сохранена, но домены youtube.com/google.com не найдены.</b>\n"
+                "Лучше экспортируй файл <code>cookies.txt</code> (Netscape) через расширение "
+                "<i>Get cookies.txt LOCALLY</i> и отправь его документом с подписью <code>/yt_cookies</code>.",
+                parse_mode="HTML",
+            )
+            return
+        await message.answer(
+            "🍪 <b>Cookies YouTube успешно сохранены и активированы!</b>\n\n"
+            f"✅ Файл сессии: <code>{html.escape(str(cf))}</code>\n"
+            "✨ Сохранено в базе (переживёт перезапуск Render).\n\n"
+            "<i>Чтобы удалить:</i> <code>/del_yt_cookies</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    from downloader import setup_cookies_file
+    active_file = setup_cookies_file("youtube")
+    db_val = a.get_bot_setting("youtube_cookies", "")
+    has_env = bool(os.environ.get("YOUTUBE_COOKIES") or os.environ.get("YTDLP_COOKIES"))
+    if active_file or db_val or has_env:
+        src = (
+            "База данных бота"
+            if db_val
+            else ("Переменные окружения" if has_env else "Файл на диске")
+        )
+        await message.answer(
+            f"🍪 <b>Статус Cookies YouTube:</b>\n"
+            f"✅ <b>{'Активны' if active_file else 'Заданы, но не распознаны (нет доменов youtube/google)'}</b>\n"
+            f"Источник: {src}\n"
+            f"📁 Файл: <code>{html.escape(str(active_file or '—'))}</code>\n\n"
+            f"💡 <b>Как обновить:</b> скинь свежий файл <code>cookies.txt</code> сюда в чат с подписью <code>/yt_cookies</code>.\n"
+            f"❌ <i>Удалить:</i> <code>/del_yt_cookies</code>",
+            parse_mode="HTML",
+        )
+    else:
+        await message.answer(
+            "🍪 <b>Статус Cookies YouTube:</b>\n"
+            "⚠️ <b>Не установлены</b>\n\n"
+            "💡 <b>Как добавить (без личного аккаунта):</b>\n"
+            "1. Войди в отдельный пустой Google-аккаунт в режиме Инкогнито на <code>youtube.com</code>.\n"
+            "2. Экспортируй <code>cookies.txt</code> (формат Netscape, например через <i>Get cookies.txt LOCALLY</i>).\n"
+            "3. Отправь этот файл сюда в чат с подписью <code>/yt_cookies</code> — он сохранится в БД навсегда!",
+            parse_mode="HTML",
+        )
+
+
+def _clear_youtube_cookies(a) -> None:
+    a.set_bot_setting("youtube_cookies", "")
+    os.environ.pop("YOUTUBE_COOKIES", None)
+    os.environ.pop("YTDLP_COOKIES", None)
+    base_dir = os.path.dirname(os.path.dirname(__file__))
+    p = os.path.join(base_dir, "youtube_cookies.txt")
+    try:
+        if os.path.exists(p):
+            os.remove(p)
+    except Exception:
+        pass
+
+
+@router.message(Command("del_yt_cookies"))
+async def handle_del_yt_cookies_command(message: types.Message):
+    a = _app()
+    user_id = message.from_user.id if message.from_user else 0
+    if not a.is_bot_admin(user_id):
+        await message.answer(a.admin_denied_text(user_id), parse_mode="HTML")
+        return
+    _clear_youtube_cookies(a)
+    await message.answer(
+        "🗑 <b>Cookies YouTube удалены.</b> YouTube снова работает через анонимный WARP.",
+        parse_mode="HTML",
+    )
+
+
 @router.message(Command("del_cookies"))
 async def handle_del_cookies_command(message: types.Message):
     a = _app()
     user_id = message.from_user.id if message.from_user else 0
     if not a.is_bot_admin(user_id):
         await message.answer(a.admin_denied_text(user_id), parse_mode="HTML")
+        return
+
+    parts = (message.text or "").strip().split(maxsplit=1)
+    if len(parts) > 1 and parts[1].strip().lower() in ("yt", "youtube"):
+        _clear_youtube_cookies(a)
+        await message.answer(
+            "🗑 <b>Cookies YouTube удалены.</b> YouTube снова работает через анонимный WARP.",
+            parse_mode="HTML",
+        )
         return
 
     a.set_bot_setting("instagram_cookies", "")
@@ -239,24 +342,52 @@ async def handle_cookies_document(message: types.Message):
     if not a.is_bot_admin(user_id):
         return
 
-    if caption.startswith("/cookies") or "cookie" in fn:
+    if caption.startswith(("/cookies", "/yt_cookies")) or "cookie" in fn:
         if doc.file_size and doc.file_size > 512 * 1024:
             await message.answer("⚠️ Файл слишком большой для файла cookies (лимит 512 КБ).")
             return
         try:
             file_info = await a.bot.get_file(doc.file_id)
             base_dir = os.path.dirname(os.path.dirname(__file__))
-            dest = os.path.join(base_dir, "instagram_cookies.txt")
-            await a.bot.download_file(file_info.file_path, dest)
-            with open(dest, "r", encoding="utf-8", errors="ignore") as f:
+            tmp_dest = os.path.join(base_dir, "_upload_cookies.tmp")
+            await a.bot.download_file(file_info.file_path, tmp_dest)
+            with open(tmp_dest, "r", encoding="utf-8", errors="ignore") as f:
                 content = f.read()
-            a.set_bot_setting("instagram_cookies", content)
-            os.environ["INSTAGRAM_COOKIES"] = content
-            await message.answer(
-                "🍪 <b>Файл cookies успешно загружен и сохранен!</b>\n\n"
-                f"✅ Сохранено в <code>instagram_cookies.txt</code> ({round(len(content)/1024, 1)} КБ).\n"
-                "✨ Теперь ролики 18+ и закрытые посты будут скачиваться с этой сессией.",
-                parse_mode="HTML",
+            try:
+                os.remove(tmp_dest)
+            except OSError:
+                pass
+
+            low_c = content.lower()
+            is_yt = (
+                caption.startswith("/yt_cookies")
+                or "youtube" in fn
+                or "yt" in fn
+                or ((".youtube.com" in low_c or ".google.com" in low_c) and "instagram.com" not in low_c)
             )
+            if is_yt:
+                dest = os.path.join(base_dir, "youtube_cookies.txt")
+                with open(dest, "w", encoding="utf-8") as f:
+                    f.write(content)
+                a.set_bot_setting("youtube_cookies", content)
+                os.environ["YOUTUBE_COOKIES"] = content
+                await message.answer(
+                    "🍪 <b>Файл cookies YouTube загружен и активирован!</b>\n\n"
+                    f"✅ Сохранено в БД и <code>youtube_cookies.txt</code> ({round(len(content)/1024, 1)} КБ).\n"
+                    "✨ YouTube Shorts теперь будет использовать эту сессию при блокировках WARP.",
+                    parse_mode="HTML",
+                )
+            else:
+                dest = os.path.join(base_dir, "instagram_cookies.txt")
+                with open(dest, "w", encoding="utf-8") as f:
+                    f.write(content)
+                a.set_bot_setting("instagram_cookies", content)
+                os.environ["INSTAGRAM_COOKIES"] = content
+                await message.answer(
+                    "🍪 <b>Файл cookies успешно загружен и сохранен!</b>\n\n"
+                    f"✅ Сохранено в <code>instagram_cookies.txt</code> ({round(len(content)/1024, 1)} КБ).\n"
+                    "✨ Теперь ролики 18+ и закрытые посты будут скачиваться с этой сессией.",
+                    parse_mode="HTML",
+                )
         except Exception as e:
             await message.answer(f"❌ Ошибка сохранения cookies: {e}")

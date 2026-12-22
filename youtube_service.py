@@ -115,17 +115,25 @@ async def download_youtube(
     anon_client_profiles = [
         ("visionos", visionos_args),
         ("android_vr", android_vr_args),
-        ("tv_web", {'youtube': {'player_client': ['tv_samsung', 'web_embedded', 'tv_simply']}}),
+        ("tv_web", {'youtube': {'player_client': ['tv_simply', 'web_safari', 'mweb']}}),
     ]
     cookie_profiles = [
         ("default", None),
-        ("tv_web", {'youtube': {'player_client': ['tv_samsung', 'web_embedded']}}),
+        ("tv_web", {'youtube': {'player_client': ['mweb', 'web_safari', 'tv_simply']}}),
     ]
     attempts_log: List[str] = []
     attempted = set()
     warp_refreshed = False
     warp_dead = False
     loop = asyncio.get_running_loop()
+
+    def _current_warp_ip_mode() -> Optional[str]:
+        try:
+            if warp_proxy_module and hasattr(warp_proxy_module, "warp"):
+                return warp_proxy_module.warp.status().get("ip_mode")
+        except Exception:
+            pass
+        return None
 
     async def _try_refresh_warp() -> Optional[str]:
         nonlocal warp_refreshed
@@ -135,7 +143,10 @@ async def download_youtube(
             return None
         warp_refreshed = True
         try:
-            await warp_proxy_module.warp.mark_unhealthy()
+            try:
+                await warp_proxy_module.warp.mark_unhealthy(rotate_ip_mode=True, rotate_config=True)
+            except TypeError:
+                await warp_proxy_module.warp.mark_unhealthy()
             if await warp_proxy_module.warp.ensure_ready(timeout=25.0):
                 return warp_proxy_module.warp.proxy_url
         except Exception as re_err:
@@ -434,6 +445,7 @@ async def download_youtube(
         error_detail=safe_detail,
         attempts=attempts_log,
         has_cookies=has_yt_cookies,
+        warp_ip_mode=_current_warp_ip_mode(),
     )
     if is_unavailable_permanently and last_error:
         raise last_error

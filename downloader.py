@@ -531,30 +531,60 @@ def _cleanup_stale_downloads(max_age_seconds: int = 2 * 60 * 60):
         pass
 
 
+def _normalize_raw_cookies(raw: str) -> str:
+    """Нормализует cookies из env/БД: снимает кавычки, разворачивает \\n/\\t и base64."""
+    s = str(raw or "").strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+        s = s[1:-1].strip()
+    if not s:
+        return ""
+    if "\n" not in s and "\t" not in s and ";" not in s and len(s) >= 24:
+        import base64
+        padded = s + ("=" * ((4 - len(s) % 4) % 4))
+        try:
+            decoded_bytes = base64.b64decode(padded, validate=True)
+            decoded = decoded_bytes.decode("utf-8")
+            if "# Netscape" in decoded or ("\t" in decoded and ("youtube.com" in decoded or "google.com" in decoded or "instagram.com" in decoded)):
+                s = decoded.strip()
+        except Exception:
+            pass
+    if "\n" not in s and ("\\n" in s or "\\t" in s):
+        s = s.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\t", "\t").strip()
+    return s
+
+
+def _cookies_match_platform(content: str, platform: Optional[str]) -> bool:
+    """Проверяет, что Netscape cookies действительно относятся к нужной платформе."""
+    if platform != "youtube":
+        return True
+    lines = [ln.strip() for ln in (content or "").splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+    if not lines:
+        return False
+    for ln in lines:
+        parts = ln.split("\t")
+        dom = parts[0].lower() if parts else ""
+        if "youtube.com" in dom or "google.com" in dom:
+            return True
+    return False
+
+
 def setup_cookies_file(platform: str = None) -> Optional[str]:
     """
     Создает или находит cookies.txt для yt-dlp.
     Поддерживает:
     - Переменные окружения (INSTAGRAM_COOKIES, YOUTUBE_COOKIES, YTDLP_COOKIES)
-    - Базу данных bot_settings (если установлены через команду бота /cookies)
+    - Базу данных bot_settings (Neon PostgreSQL / SQLite через db.get_bot_setting)
     - Файлы на диске: instagram_cookies.txt, youtube_cookies.txt или общий cookies.txt
-    - Строки cookies браузера (sessionid=...; ds_user_id=...) и Netscape-формат
+    - Строки cookies браузера, base64, экранированные \\n/\\t и Netscape-формат
     """
     base_dir = os.path.dirname(__file__)
 
-    # 1. Проверяем сохраненные настройки в БД (если были отправлены в чат)
+    # 1. Проверяем сохраненные настройки в БД (Neon Postgres или SQLite)
     db_cookie = ""
     try:
-        import sqlite3
-        db_path = os.path.join(base_dir, "users.db")
-        if os.path.exists(db_path):
-            with sqlite3.connect(db_path) as conn:
-                c = conn.cursor()
-                key = f"{platform}_cookies" if platform else "instagram_cookies"
-                c.execute("SELECT value FROM bot_settings WHERE key = ?", (key,))
-                row = c.fetchone()
-                if row and row[0]:
-                    db_cookie = str(row[0]).strip()
+        import db as _db_mod
+        key = f"{platform}_cookies" if platform else "instagram_cookies"
+        db_cookie = str(_db_mod.get_bot_setting(key, "") or "").strip()
     except Exception:
         pass
 
@@ -569,7 +599,7 @@ def setup_cookies_file(platform: str = None) -> Optional[str]:
         or os.environ.get("YTDLP_COOKIES", "").strip()
     )
 
-    raw = raw_yt if platform == "youtube" else raw_ig
+    raw = _normalize_raw_cookies(raw_yt if platform == "youtube" else raw_ig)
     cookies_path = os.path.join(base_dir, f"{platform or 'cookies'}_cookies.txt")
 
     # 2. Если ключа из БД/окружения нет — используем готовые файлы на диске.
@@ -579,15 +609,30 @@ def setup_cookies_file(platform: str = None) -> Optional[str]:
         if platform in ("instagram", "youtube"):
             specific = os.path.join(base_dir, f"{platform}_cookies.txt")
             if os.path.exists(specific) and os.path.getsize(specific) > 10:
+                if platform == "youtube":
+                    try:
+                        with open(specific, "r", encoding="utf-8", errors="ignore") as f_chk:
+                            if not _cookies_match_platform(f_chk.read(), "youtube"):
+                                logger.warning("youtube_cookies.txt не содержит доменов youtube.com/google.com — пропускаю")
+                                return None
+                    except Exception:
+                        pass
                 return specific
         common_path = os.path.join(base_dir, "cookies.txt")
         if os.path.exists(common_path) and os.path.getsize(common_path) > 10:
+            if platform == "youtube":
+                try:
+                    with open(common_path, "r", encoding="utf-8", errors="ignore") as f_chk:
+                        if not _cookies_match_platform(f_chk.read(), "youtube"):
+                            return None
+                except Exception:
+                    pass
             return common_path
         return None
 
     try:
         # Если это уже существующий путь к файлу
-        if os.path.exists(raw):
+        if len(raw) < 260 and "\n" not in raw and os.path.exists(raw):
             return raw
 
         # Если это Netscape-формат
@@ -625,6 +670,10 @@ def setup_cookies_file(platform: str = None) -> Optional[str]:
                         if u_cand.isdigit():
                             lines.append(f"{domain}\tTRUE\t/\tTRUE\t2147483647\tds_user_id\t{u_cand}")
             content = "\n".join(lines) + "\n"
+
+        if platform == "youtube" and not _cookies_match_platform(content, "youtube"):
+            logger.warning("Cookies для YouTube не содержат доменов youtube.com/google.com — игнорирую")
+            return None
 
         with open(cookies_path, "w", encoding="utf-8") as cf:
             cf.write(content)

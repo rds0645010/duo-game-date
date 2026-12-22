@@ -220,6 +220,15 @@ def _transport_candidates() -> list[str]:
     return ["http3", "http2"]
 
 
+def _ip_mode_candidates() -> list[str]:
+    mode = os.getenv("WARP_IP_MODE", "auto").strip().lower()
+    if mode in ("ipv4", "v4", "4"):
+        return ["ipv4"]
+    if mode in ("dual", "dual-stack", "ipv6", "v6", "6", "auto_dual"):
+        return ["dual"]
+    return ["ipv4", "dual"]
+
+
 def _config_is_valid(path: str) -> bool:
     try:
         with open(path, "r", encoding="utf-8") as f:
@@ -325,6 +334,10 @@ class WarpProxy:
         self._port: int | None = None
         self._ready = False
         self._transport: str | None = None
+        self._ip_mode: str = _ip_mode_candidates()[0]
+        self._preferred_ip_mode: str | None = None
+        self._force_reregister = False
+        self._last_reregister_at = 0.0
         self._egress_ip: str | None = None
         self._colo: str | None = None
         self._last_error = ""
@@ -354,6 +367,7 @@ class WarpProxy:
             "supported": self.supported,
             "ready": bool(self._ready and self._is_running()),
             "transport": self._transport,
+            "ip_mode": self._ip_mode,
             "proxy": self.proxy_url,
             "port": self._port,
             "pid": self._proc.pid if self._proc else None,
@@ -416,6 +430,13 @@ class WarpProxy:
 
             binary, config = await asyncio.to_thread(self._prepare_sync)
             os.makedirs(_DATA_DIR, exist_ok=True)
+            ip_candidates = _ip_mode_candidates()
+            active_ip_mode = (
+                self._preferred_ip_mode
+                if self._preferred_ip_mode in ip_candidates
+                else ip_candidates[0]
+            )
+            ip_flags = ["-S"] if active_ip_mode == "ipv4" else []
             last_err = ""
             for transport in _transport_candidates():
                 port = int(os.getenv("WARP_PROXY_PORT", "0") or 0) or _find_free_port()
@@ -427,17 +448,19 @@ class WarpProxy:
                 if transport == "http3":
                     cmd = [
                         binary, "-c", config, "http-proxy", "--always-reconnect",
+                        *ip_flags,
                         "-l", "--system-dns",
                         "-b", "127.0.0.1", "-p", str(port),
                     ]
                 else:
                     cmd = [
                         binary, "-c", config, "http-proxy", "--http2", "--always-reconnect",
+                        *ip_flags,
                         "-l", "--system-dns",
                         "-b", "127.0.0.1", "-p", str(port),
                     ]
 
-                logger.info("Запускаю WARP-прокси (%s): порт %s", transport, port)
+                logger.info("Запускаю WARP-прокси (%s/%s): порт %s", transport, active_ip_mode, port)
                 warp_env = {
                     **os.environ,
                     "GOMEMLIMIT": os.getenv("WARP_GOMEMLIMIT", "40MiB"),
@@ -468,11 +491,12 @@ class WarpProxy:
                 if ok:
                     self._ready = True
                     self._transport = transport
+                    self._ip_mode = active_ip_mode
                     self._started_at = time.time()
                     self._next_retry_at = 0.0
                     logger.info(
-                        "✅ WARP готов (%s): %s, IP %s (%s), RAM ~%s МБ",
-                        transport, self.proxy_url, self._egress_ip, self._colo,
+                        "✅ WARP готов (%s/%s): %s, IP %s (%s), RAM ~%s МБ",
+                        transport, active_ip_mode, self.proxy_url, self._egress_ip, self._colo,
                         _read_rss_mb(self._proc.pid) if self._proc else "?",
                     )
                     return True
@@ -486,6 +510,33 @@ class WarpProxy:
     def _prepare_sync(self) -> tuple[str, str]:
         binary = ensure_binary_sync()
         self._binary = binary
+        if self._force_reregister:
+            self._force_reregister = False
+            bak = CONFIG_PATH + ".bak_rot"
+            had_cfg = os.path.isfile(CONFIG_PATH)
+            if had_cfg:
+                try:
+                    os.replace(CONFIG_PATH, bak)
+                except OSError:
+                    had_cfg = False
+            try:
+                config = ensure_config_sync(binary)
+                if had_cfg and os.path.exists(bak):
+                    try:
+                        os.remove(bak)
+                    except OSError:
+                        pass
+                return binary, config
+            except Exception as rot_err:
+                logger.warning("WARP перерегистрация не удалась (%s), возвращаю прежний конфиг", rot_err)
+                if had_cfg and os.path.isfile(bak):
+                    try:
+                        os.replace(bak, CONFIG_PATH)
+                    except OSError:
+                        pass
+                if os.path.isfile(CONFIG_PATH) and _config_is_valid(CONFIG_PATH):
+                    return binary, CONFIG_PATH
+                raise
         config = ensure_config_sync(binary)
         return binary, config
 
@@ -548,10 +599,25 @@ class WarpProxy:
             logger.debug("WARP trace error: %s", e)
         return False
 
-    async def mark_unhealthy(self) -> None:
-        """Сбрасывает зависший туннель, чтобы следующий запрос поднял его заново."""
+    async def mark_unhealthy(
+        self,
+        *,
+        rotate_ip_mode: bool = False,
+        rotate_config: bool = False,
+    ) -> None:
+        """Сбрасывает зависший/заблокированный туннель; умеет менять стек (ipv4↔dual) и конфиг WARP."""
         self._ready = False
         self._next_retry_at = 0.0
+        if rotate_ip_mode:
+            cands = _ip_mode_candidates()
+            if len(cands) > 1:
+                cur = self._preferred_ip_mode or self._ip_mode or cands[0]
+                self._preferred_ip_mode = "dual" if cur == "ipv4" else "ipv4"
+        if rotate_config:
+            now = time.time()
+            if (now - self._last_reregister_at) >= 90.0:
+                self._force_reregister = True
+                self._last_reregister_at = now
         if self._lock is None:
             self._lock = asyncio.Lock()
         async with self._lock:
