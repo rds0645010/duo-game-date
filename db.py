@@ -15,6 +15,7 @@ import logging
 import os
 import queue
 import sqlite3
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any, List, Callable, Tuple
@@ -27,6 +28,143 @@ _pg_disabled = False
 _pg_fallback_error = ""
 _psycopg_mod = None
 _psycopg_checked = False
+
+_MEM_CACHE_LOCK = threading.Lock()
+_USER_SETTINGS_MEM: Dict[Tuple[str, int], Tuple[Optional[bool], Optional[bool], float]] = {}
+_USER_SETTINGS_MAX = 500
+_USER_SETTINGS_TTL = 600.0
+_MEDIA_CACHE_MEM: Dict[Tuple[str, str], Tuple[Dict[str, Any], float]] = {}
+_MEDIA_CACHE_MAX = 300
+_MEDIA_CACHE_TTL = 1800.0
+_DL_TOKEN_MEM: Dict[Tuple[str, str], Tuple[str, Optional[str], float]] = {}
+_DL_TOKEN_MAX = 500
+_DL_TOKEN_TTL = 7200.0
+
+
+def _db_ns(db_path: str = None) -> str:
+    return db_path or DB_PATH
+
+
+def _mem_prune(cache: dict, max_size: int, ttl: float, now: float) -> None:
+    expired = [k for k, v in cache.items() if (now - v[-1]) > ttl]
+    for k in expired:
+        cache.pop(k, None)
+    if len(cache) > max_size:
+        overflow = len(cache) - max_size
+        oldest = sorted(cache.items(), key=lambda kv: kv[1][-1])[:overflow]
+        for k, _ in oldest:
+            cache.pop(k, None)
+
+
+def _get_user_settings_mem(user_id: int, db_path: str = None) -> Tuple[Optional[bool], Optional[bool]]:
+    if not user_id:
+        return None, None
+    key = (_db_ns(db_path), int(user_id))
+    now = time.monotonic()
+    with _MEM_CACHE_LOCK:
+        entry = _USER_SETTINGS_MEM.get(key)
+        if not entry:
+            return None, None
+        cap, pm, ts = entry
+        if (now - ts) > _USER_SETTINGS_TTL:
+            _USER_SETTINGS_MEM.pop(key, None)
+            return None, None
+        return cap, pm
+
+
+def _set_user_settings_mem(
+    user_id: int,
+    *,
+    inline_caption: Optional[bool] = None,
+    save_inline_to_pm: Optional[bool] = None,
+    db_path: str = None,
+) -> None:
+    if not user_id:
+        return
+    key = (_db_ns(db_path), int(user_id))
+    now = time.monotonic()
+    with _MEM_CACHE_LOCK:
+        prev = _USER_SETTINGS_MEM.get(key)
+        p_cap = prev[0] if (prev and (now - prev[2]) <= _USER_SETTINGS_TTL) else None
+        p_pm = prev[1] if (prev and (now - prev[2]) <= _USER_SETTINGS_TTL) else None
+        _USER_SETTINGS_MEM[key] = (
+            p_cap if inline_caption is None else bool(inline_caption),
+            p_pm if save_inline_to_pm is None else bool(save_inline_to_pm),
+            now,
+        )
+        _mem_prune(_USER_SETTINGS_MEM, _USER_SETTINGS_MAX, _USER_SETTINGS_TTL, now)
+
+
+def get_cached_media_mem(url: str, db_path: str = None) -> Optional[Dict[str, Any]]:
+    """Быстрый O(1) поиск в RAM-кэше медиа без обращения к БД."""
+    if not url:
+        return None
+    ns = _db_ns(db_path)
+    clean_u = url.split("?")[0].strip().rstrip("/")
+    canon_k = get_canonical_media_key(url)
+    now = time.monotonic()
+    with _MEM_CACHE_LOCK:
+        for k in (canon_k, clean_u):
+            if not k:
+                continue
+            entry = _MEDIA_CACHE_MEM.get((ns, k))
+            if not entry:
+                continue
+            val, ts = entry
+            if (now - ts) > _MEDIA_CACHE_TTL:
+                _MEDIA_CACHE_MEM.pop((ns, k), None)
+                continue
+            return dict(val)
+    return None
+
+
+def _set_cached_media_mem(url: str, data: Dict[str, Any], db_path: str = None) -> None:
+    if not url or not data or not data.get("file_id"):
+        return
+    ns = _db_ns(db_path)
+    clean_u = url.split("?")[0].strip().rstrip("/")
+    canon_k = get_canonical_media_key(url)
+    now = time.monotonic()
+    val = dict(data)
+    with _MEM_CACHE_LOCK:
+        for k in {canon_k, clean_u}:
+            if k:
+                _MEDIA_CACHE_MEM[(ns, k)] = (val, now)
+        _mem_prune(_MEDIA_CACHE_MEM, _MEDIA_CACHE_MAX, _MEDIA_CACHE_TTL, now)
+
+
+def _evict_cached_media_mem(keys: List[str], db_path: str = None) -> None:
+    ns = _db_ns(db_path)
+    with _MEM_CACHE_LOCK:
+        for k in keys:
+            if k:
+                _MEDIA_CACHE_MEM.pop((ns, k), None)
+
+
+def _set_dl_token_mem(token: str, url: str, file_path: Optional[str] = None, db_path: str = None) -> None:
+    if not token or not url:
+        return
+    key = (_db_ns(db_path), token.strip())
+    now = time.monotonic()
+    with _MEM_CACHE_LOCK:
+        _DL_TOKEN_MEM[key] = (url, file_path, now)
+        _mem_prune(_DL_TOKEN_MEM, _DL_TOKEN_MAX, _DL_TOKEN_TTL, now)
+
+
+def _get_dl_token_mem(token: str, db_path: str = None) -> Optional[Tuple[str, Optional[str]]]:
+    if not token:
+        return None
+    key = (_db_ns(db_path), token.strip())
+    now = time.monotonic()
+    with _MEM_CACHE_LOCK:
+        entry = _DL_TOKEN_MEM.get(key)
+        if not entry:
+            return None
+        u, fp, ts = entry
+        if (now - ts) > _DL_TOKEN_TTL:
+            _DL_TOKEN_MEM.pop(key, None)
+            return None
+        return u, fp
 
 
 def get_database_url() -> str:
@@ -1518,10 +1656,9 @@ def get_user_recent_downloads(user_id: int, limit: int = 15, db_path: str = None
     return items
 
 
-def save_dl_token(url: str, file_path: str = None, db_path: str = None) -> str:
-    if not url:
-        return ""
-    token = str(uuid.uuid4()).replace("-", "")[:12]
+def persist_dl_token(token: str, url: str, file_path: str = None, db_path: str = None) -> None:
+    if not token or not url:
+        return
     with get_db_connection(db_path) as conn:
         conn.execute("""
             INSERT INTO dl_tokens (token, url, file_path)
@@ -1532,12 +1669,41 @@ def save_dl_token(url: str, file_path: str = None, db_path: str = None) -> str:
                 created_at = CURRENT_TIMESTAMP
         """, (token, url, file_path))
         conn.commit()
+
+
+def create_dl_token_fast(url: str, file_path: str = None, db_path: str = None) -> Tuple[str, bool]:
+    """
+    Создаёт токен мгновенно в RAM (_DL_TOKEN_MEM).
+    На SQLite также сразу записывает в БД и возвращает (token, True).
+    На PostgreSQL возвращает (token, False), чтобы caller записал в БД в фоне.
+    """
+    if not url:
+        return "", True
+    token = str(uuid.uuid4()).replace("-", "")[:12]
+    _set_dl_token_mem(token, url, file_path, db_path=db_path)
+    if not is_postgres(db_path):
+        persist_dl_token(token, url, file_path=file_path, db_path=db_path)
+        return token, True
+    return token, False
+
+
+def save_dl_token(url: str, file_path: str = None, db_path: str = None) -> str:
+    if not url:
+        return ""
+    token = str(uuid.uuid4()).replace("-", "")[:12]
+    _set_dl_token_mem(token, url, file_path, db_path=db_path)
+    persist_dl_token(token, url, file_path=file_path, db_path=db_path)
     return token
 
 
 def update_dl_token_file(token: str, file_path: str, db_path: str = None):
     if not token or not file_path:
         return
+    key = (_db_ns(db_path), token.strip())
+    with _MEM_CACHE_LOCK:
+        entry = _DL_TOKEN_MEM.get(key)
+        if entry:
+            _DL_TOKEN_MEM[key] = (entry[0], file_path, time.monotonic())
     try:
         with get_db_connection(db_path) as conn:
             conn.execute("UPDATE dl_tokens SET file_path = ? WHERE token = ?", (file_path, token))
@@ -1549,17 +1715,22 @@ def update_dl_token_file(token: str, file_path: str, db_path: str = None):
 def get_dl_token_info(token: str, db_path: str = None) -> Tuple[Optional[str], Optional[str]]:
     if not token:
         return None, None
+    mem = _get_dl_token_mem(token, db_path=db_path)
+    if mem is not None:
+        return mem
     with get_db_connection(db_path) as conn:
         cursor = conn.cursor()
         try:
             cursor.execute("SELECT url, file_path FROM dl_tokens WHERE token = ?", (token.strip(),))
             row = cursor.fetchone()
             if row:
+                _set_dl_token_mem(token, row[0], row[1], db_path=db_path)
                 return row[0], row[1]
         except Exception:
             cursor.execute("SELECT url FROM dl_tokens WHERE token = ?", (token.strip(),))
             row = cursor.fetchone()
             if row:
+                _set_dl_token_mem(token, row[0], None, db_path=db_path)
                 return row[0], None
     return None, None
 
@@ -1567,16 +1738,21 @@ def get_dl_token_info(token: str, db_path: str = None) -> Tuple[Optional[str], O
 def get_user_inline_caption(user_id: int, db_path: str = None) -> bool:
     if not user_id:
         return True
+    cap_mem, _ = _get_user_settings_mem(user_id, db_path=db_path)
+    if cap_mem is not None:
+        return cap_mem
+    val = True
     try:
         with get_db_connection(db_path) as conn:
             row = conn.execute(
                 "SELECT inline_caption FROM user_settings WHERE user_id = ?", (user_id,)
             ).fetchone()
             if row is not None and row[0] is not None:
-                return bool(row[0])
+                val = bool(row[0])
     except Exception:
         pass
-    return True
+    _set_user_settings_mem(user_id, inline_caption=val, db_path=db_path)
+    return val
 
 
 def set_user_inline_caption(user_id: int, enabled: bool, db_path: str = None):
@@ -1591,21 +1767,27 @@ def set_user_inline_caption(user_id: int, enabled: bool, db_path: str = None):
                 updated_at = CURRENT_TIMESTAMP
         """, (user_id, 1 if enabled else 0))
         conn.commit()
+    _set_user_settings_mem(user_id, inline_caption=bool(enabled), db_path=db_path)
 
 
 def get_user_save_to_pm(user_id: int, db_path: str = None) -> bool:
     if not user_id:
         return False
+    _, pm_mem = _get_user_settings_mem(user_id, db_path=db_path)
+    if pm_mem is not None:
+        return pm_mem
+    val = False
     try:
         with get_db_connection(db_path) as conn:
             row = conn.execute(
                 "SELECT save_inline_to_pm FROM user_settings WHERE user_id = ?", (user_id,)
             ).fetchone()
             if row is not None and row[0] is not None:
-                return bool(row[0])
+                val = bool(row[0])
     except Exception:
         pass
-    return False
+    _set_user_settings_mem(user_id, save_inline_to_pm=val, db_path=db_path)
+    return val
 
 
 def set_user_save_to_pm(user_id: int, enabled: bool, db_path: str = None):
@@ -1621,6 +1803,7 @@ def set_user_save_to_pm(user_id: int, enabled: bool, db_path: str = None):
                     updated_at = CURRENT_TIMESTAMP
             """, (user_id, 1 if enabled else 0))
             conn.commit()
+        _set_user_settings_mem(user_id, save_inline_to_pm=bool(enabled), db_path=db_path)
     except Exception:
         pass
 
@@ -1628,6 +1811,9 @@ def set_user_save_to_pm(user_id: int, enabled: bool, db_path: str = None):
 def get_cached_media(url: str, db_path: str = None) -> Optional[Dict[str, Any]]:
     if not url:
         return None
+    mem = get_cached_media_mem(url, db_path=db_path)
+    if mem is not None:
+        return mem
     clean_u = url.split("?")[0].strip().rstrip("/")
     canon_k = get_canonical_media_key(url)
     row = None
@@ -1661,7 +1847,7 @@ def get_cached_media(url: str, db_path: str = None) -> Optional[Dict[str, Any]]:
                 m_inf = json.loads(row[6])
             except Exception:
                 m_inf = None
-        return {
+        data = {
             "file_id": row[0],
             "title": row[1],
             "platform": row[2],
@@ -1670,6 +1856,8 @@ def get_cached_media(url: str, db_path: str = None) -> Optional[Dict[str, Any]]:
             "music": row[5] if len(row) > 5 else None,
             "music_info": m_inf,
         }
+        _set_cached_media_mem(url, data, db_path=db_path)
+        return dict(data)
     return None
 
 
@@ -1721,6 +1909,19 @@ def save_cached_media(
                         created_at = CURRENT_TIMESTAMP
                 """, (u_key, file_id, media_type, title, platform, author))
         conn.commit()
+    _set_cached_media_mem(
+        url,
+        {
+            "file_id": file_id,
+            "title": title,
+            "platform": platform,
+            "author": author,
+            "media_type": media_type or "video",
+            "music": music,
+            "music_info": music_info if isinstance(music_info, dict) else None,
+        },
+        db_path=db_path,
+    )
 
 
 def delete_cached_media(url: str, db_path: str = None):
@@ -1731,6 +1932,7 @@ def delete_cached_media(url: str, db_path: str = None):
     keys = [k for k in {clean_u, canon_k} if k]
     if not keys:
         return
+    _evict_cached_media_mem(keys, db_path=db_path)
     try:
         with get_db_connection(db_path) as conn:
             conn.executemany("DELETE FROM video_cache WHERE url = ?", [(k,) for k in keys])

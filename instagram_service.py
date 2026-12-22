@@ -462,8 +462,14 @@ async def _download_from_instagram_meta(
                     dest = f"{output_prefix}_{idx}.mp4"
                     tmp_dest = f"{dest}.part"
                     try:
-                        await download_file_func(best_v["url"], tmp_dest, proxy=proxy_url)
-                        if os.path.exists(tmp_dest) and (not is_valid_mp4_func or is_valid_mp4_func(tmp_dest)):
+                        ok_vid = await _download_cdn_direct_first(
+                            best_v["url"],
+                            tmp_dest,
+                            proxy_url,
+                            download_file_func,
+                            validate_func=(lambda p: not is_valid_mp4_func or is_valid_mp4_func(p)),
+                        )
+                        if ok_vid:
                             os.replace(tmp_dest, dest)
                             album_files[idx] = dest
                             return
@@ -488,8 +494,13 @@ async def _download_from_instagram_meta(
                     dest = f"{output_prefix}_{idx}.jpg"
                     tmp_dest = f"{dest}.part"
                     try:
-                        await download_file_func(photo_url, tmp_dest, proxy=proxy_url)
-                        if os.path.exists(tmp_dest) and os.path.getsize(tmp_dest) > 1000:
+                        ok_img = await _download_cdn_direct_first(
+                            photo_url,
+                            tmp_dest,
+                            proxy_url,
+                            download_file_func,
+                        )
+                        if ok_img:
                             os.replace(tmp_dest, dest)
                             album_files[idx] = dest
                             return
@@ -586,8 +597,8 @@ async def _download_from_instagram_meta(
         best_t = max(thumbs, key=lambda t: (t.get("width") or 0) * (t.get("height") or 0))
         dest = f"{output_prefix}.jpg"
         try:
-            await download_file_func(best_t["url"], dest, proxy=proxy_url)
-            if os.path.exists(dest) and os.path.getsize(dest) > 1000:
+            ok_p = await _download_cdn_direct_first(best_t["url"], dest, proxy_url, download_file_func)
+            if ok_p:
                 return {
                     "file_path": dest,
                     "is_photo": True,
@@ -614,8 +625,15 @@ async def _download_from_instagram_meta(
         best_v = max(muxed_v, key=lambda f: f.get("height") or 0)
         dest = f"{output_prefix}.mp4"
         try:
-            await download_file_func(best_v["url"], dest, proxy=proxy_url)
-            if os.path.exists(dest) and (not is_valid_mp4_func or is_valid_mp4_func(dest)):
+            ok_v = await _download_cdn_direct_first(
+                best_v["url"],
+                dest,
+                proxy_url,
+                download_file_func,
+                progress_callback=progress_callback,
+                validate_func=(lambda p: not is_valid_mp4_func or is_valid_mp4_func(p)),
+            )
+            if ok_v:
                 return {
                     "file_path": dest,
                     "platform": "instagram",
@@ -653,6 +671,179 @@ def _validate_reel_mp4(dest: str, is_valid_mp4_func=None) -> bool:
         return size > 2000
 
 
+async def _download_cdn_direct_first(
+    url: str,
+    dest: str,
+    warp_proxy_url: Optional[str],
+    download_file_func,
+    progress_callback=None,
+    validate_func=None,
+) -> bool:
+    """
+    Скачивает файл с CDN Instagram напрямую (без bottlenecks userspace WARP);
+    при неудаче автоматически откатывается на локальный WARP-прокси.
+    """
+    proxies = [None, warp_proxy_url] if warp_proxy_url else [None]
+    for cur_proxy in proxies:
+        try:
+            try:
+                await download_file_func(url, dest, proxy=cur_proxy, progress_callback=progress_callback)
+            except TypeError:
+                await download_file_func(url, dest, proxy=cur_proxy)
+            if validate_func is not None:
+                valid = bool(validate_func(dest))
+            else:
+                valid = bool(os.path.exists(dest) and os.path.getsize(dest) > 1000)
+            if valid:
+                return True
+        except Exception as e:
+            logger.debug(f"[Instagram] CDN download failed (proxy={'warp' if cur_proxy else 'direct'}): {e}")
+        if os.path.exists(dest):
+            try:
+                os.remove(dest)
+            except OSError:
+                pass
+    return False
+
+
+def _merge_av_ffmpeg_sync(video_path: str, audio_path: str, output_path: str, ffmpeg_path: str) -> bool:
+    import subprocess
+    cmd = [
+        ffmpeg_path, "-y",
+        "-i", video_path,
+        "-i", audio_path,
+        "-c", "copy",
+        "-movflags", "+faststart",
+        output_path,
+    ]
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+        return proc.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 16 * 1024
+    except Exception as e:
+        logger.debug(f"[Instagram] ffmpeg copy merge failed: {e}")
+        return False
+
+
+def _select_ig_formats(formats: List[Dict[str, Any]], max_height: int = 1280):
+    v_all = [f for f in (formats or []) if f.get("url") and f.get("vcodec") not in (None, "none")]
+    a_all = [f for f in (formats or []) if f.get("url") and f.get("acodec") not in (None, "none") and f.get("vcodec") in (None, "none")]
+    muxed = [
+        f for f in v_all
+        if f.get("acodec") not in (None, "none") and (f.get("ext") in (None, "mp4") or "mp4" in str(f.get("container") or ""))
+    ]
+    muxed_fit = [f for f in muxed if (f.get("height") or 0) <= max_height] or muxed
+    if muxed_fit:
+        best_m = max(muxed_fit, key=lambda f: (f.get("height") or 0, f.get("tbr") or 0))
+        return best_m, None, None
+    v_only = [f for f in v_all if f.get("acodec") in (None, "none")]
+    v_mp4 = [f for f in v_only if (f.get("ext") in (None, "mp4") or "avc" in str(f.get("vcodec") or "").lower())] or v_only
+    v_fit = [f for f in v_mp4 if (f.get("height") or 0) <= max_height] or v_mp4
+    a_m4a = [f for f in a_all if (f.get("ext") in (None, "m4a", "mp4") or "mp4a" in str(f.get("acodec") or "").lower())] or a_all
+    if v_fit and a_m4a:
+        best_v = max(v_fit, key=lambda f: (f.get("height") or 0, f.get("tbr") or 0))
+        best_a = max(a_m4a, key=lambda f: (f.get("abr") or f.get("tbr") or 0))
+        return None, best_v, best_a
+    return None, None, None
+
+
+async def _try_ytdlp_meta_direct_cdn(
+    clean_url: str,
+    output_prefix: str,
+    warp_proxy_url: Optional[str],
+    download_file_func,
+    is_valid_mp4_func=None,
+    ffmpeg_path: Optional[str] = None,
+    progress_callback=None,
+    extract_meta_func=None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Split-plane для Reels/видео: маленькие метаданные Polaris берём через WARP,
+    а сам MP4/DASH тянем напрямую с CDN Meta (WARP — только резерв).
+    """
+    if not (warp_proxy_url and download_file_func):
+        return None
+    meta_fn = extract_meta_func or _extract_instagram_metadata_sync
+    dest = f"{output_prefix}.mp4"
+    v_tmp = f"{output_prefix}.v.mp4"
+    a_tmp = f"{output_prefix}.a.m4a"
+    try:
+        info = await asyncio.to_thread(meta_fn, clean_url, warp_proxy_url, None)
+        if not info or info.get("entries"):
+            return None
+        formats = info.get("formats") or []
+        best_m, best_v, best_a = _select_ig_formats(formats, max_height=1280)
+        if not best_m and not (best_v and best_a and ffmpeg_path and os.path.exists(ffmpeg_path)):
+            return None
+
+        title = info.get("description") or info.get("title") or "Instagram Reels"
+        author = info.get("uploader") or info.get("channel") or "Instagram"
+        likes = info.get("like_count") or 0
+        comments = info.get("comment_count") or 0
+        track_name = info.get("track") or info.get("song")
+        artist_name = info.get("artist")
+        music_info = {"title": track_name, "author": artist_name or ""} if track_name else None
+
+        validator = lambda p: _validate_reel_mp4(p, is_valid_mp4_func)
+        if best_m:
+            ok = await _download_cdn_direct_first(
+                best_m["url"], dest, warp_proxy_url, download_file_func,
+                progress_callback=progress_callback, validate_func=validator,
+            )
+            if not ok:
+                return None
+            mode_tag = "muxed"
+        else:
+            ok_v, ok_a = await asyncio.gather(
+                _download_cdn_direct_first(
+                    best_v["url"], v_tmp, warp_proxy_url, download_file_func,
+                    progress_callback=progress_callback,
+                    validate_func=lambda p: bool(os.path.exists(p) and os.path.getsize(p) > 8192),
+                ),
+                _download_cdn_direct_first(
+                    best_a["url"], a_tmp, warp_proxy_url, download_file_func,
+                    progress_callback=None,
+                    validate_func=lambda p: bool(os.path.exists(p) and os.path.getsize(p) > 1024),
+                ),
+            )
+            if not (ok_v and ok_a):
+                return None
+            merged = await asyncio.to_thread(_merge_av_ffmpeg_sync, v_tmp, a_tmp, dest, ffmpeg_path)
+            if not merged or not validator(dest):
+                return None
+            mode_tag = "dash-parallel"
+
+        size = os.path.getsize(dest)
+        logger.info(f"⚡ [Instagram] Split-plane ({mode_tag}) прямой CDN ({size / 1048576:.1f} МБ)")
+        return {
+            "file_path": dest,
+            "platform": "instagram",
+            "title": title,
+            "author": author,
+            "filesize": size,
+            "digg_count": likes,
+            "comment_count": comments,
+            "share_count": 0,
+            "music": track_name,
+            "music_info": music_info,
+            "original_url": clean_url,
+        }
+    except Exception as e:
+        logger.debug(f"[Instagram] Split-plane meta direct CDN skipped: {e}")
+        if os.path.exists(dest):
+            try:
+                os.remove(dest)
+            except OSError:
+                pass
+        return None
+    finally:
+        for tmp_p in (v_tmp, a_tmp):
+            if os.path.exists(tmp_p):
+                try:
+                    os.remove(tmp_p)
+                except OSError:
+                    pass
+
+
 async def _try_fast_reel_embed(
     shortcode: str,
     output_prefix: str,
@@ -660,6 +851,7 @@ async def _try_fast_reel_embed(
     warp_proxy_url: str,
     download_file_func,
     is_valid_mp4_func=None,
+    progress_callback=None,
 ) -> Optional[Dict[str, Any]]:
     """
     Быстрый один запрос к публичному /reel/<shortcode>/embed/captioned/ через уже поднятый WARP.
@@ -706,10 +898,17 @@ async def _try_fast_reel_embed(
             if orig_sound_match:
                 m_track = py_html.unescape(orig_sound_match.group(1)).strip()
 
-        await download_file_func(video_urls[0], dest, proxy=warp_proxy_url)
-        if _validate_reel_mp4(dest, is_valid_mp4_func):
+        ok = await _download_cdn_direct_first(
+            video_urls[0],
+            dest,
+            warp_proxy_url,
+            download_file_func,
+            progress_callback=progress_callback,
+            validate_func=lambda p: _validate_reel_mp4(p, is_valid_mp4_func),
+        )
+        if ok:
             size = os.path.getsize(dest)
-            logger.info(f"⚡ [Instagram] Reel получен fast-embed через WARP ({size / 1048576:.1f} МБ)")
+            logger.info(f"⚡ [Instagram] Reel получен fast-embed (HTML через WARP, MP4 прямой CDN, {size / 1048576:.1f} МБ)")
             return {
                 "file_path": dest,
                 "platform": "instagram",
@@ -741,7 +940,8 @@ async def download_instagram(
     download_file_func=None,
     is_valid_mp4_func=None,
     ffmpeg_path: str = None,
-    progress_callback = None
+    progress_callback = None,
+    extract_meta_func = None,
 ) -> Dict[str, Any]:
     """
     Полностью независимый конвейер загрузки Instagram:
@@ -772,7 +972,7 @@ async def download_instagram(
 
     strategies = [("warp", warp_proxy_url), ("direct", "")] if warp_proxy_url else [("direct", "")]
 
-    # 0b. Быстрый путь для публичных Reels: 1 запрос к embed через готовый WARP (без фото-фолбэка)
+    # 0b. Быстрый путь для публичных Reels: HTML через готовый WARP, MP4 напрямую с CDN (без фото-фолбэка)
     if is_reel and shortcode and download_file_func and warp_proxy_url:
         fast_res = await _try_fast_reel_embed(
             shortcode,
@@ -781,9 +981,28 @@ async def download_instagram(
             warp_proxy_url,
             download_file_func,
             is_valid_mp4_func=is_valid_mp4_func,
+            progress_callback=progress_callback,
         )
         if fast_res:
             return fast_res
+
+    # 0c. Split-plane для Reels/видео: метаданные Polaris через WARP, сам MP4/DASH напрямую с CDN
+    allow_meta_split = (extract_meta_func is not None) or (
+        getattr(ytdlp_sync_func, "__module__", "") == "downloader"
+    )
+    if is_reel and allow_meta_split and download_file_func and warp_proxy_url:
+        split_res = await _try_ytdlp_meta_direct_cdn(
+            clean_url,
+            output_prefix,
+            warp_proxy_url,
+            download_file_func,
+            is_valid_mp4_func=is_valid_mp4_func,
+            ffmpeg_path=ffmpeg_path,
+            progress_callback=progress_callback,
+            extract_meta_func=extract_meta_func,
+        )
+        if split_res:
+            return split_res
 
     last_error = None
     no_video = False
@@ -1077,35 +1296,31 @@ async def _try_download_instagram_embed_media(
             if direct_video_urls:
                 break
 
-    # Пробуем прямое видео из embed (сначала через proxy, затем напрямую)
-    video_proxies = [proxy_url, None] if proxy_url else [None]
+    # Пробуем прямое видео из embed (сначала напрямую с CDN, затем через WARP)
     for video_url in direct_video_urls:
         dest_video = f"{output_prefix}.mp4"
-        for cur_v_proxy in video_proxies:
-            try:
-                await download_file_func(video_url, dest_video, proxy=cur_v_proxy)
-                if os.path.exists(dest_video) and (not is_valid_mp4_func or is_valid_mp4_func(dest_video)):
-                    m_inf = {"title": m_track, "author": m_artist or ""} if m_track else None
-                    return {
-                        "file_path": dest_video,
-                        "platform": "instagram",
-                        "title": title or "Instagram Reels",
-                        "author": author or "Instagram",
-                        "filesize": os.path.getsize(dest_video),
-                        "digg_count": 0,
-                        "comment_count": 0,
-                        "share_count": 0,
-                        "music": m_track,
-                        "music_info": m_inf,
-                        "original_url": f"https://www.instagram.com/p/{shortcode}/"
-                    }
-            except Exception:
-                pass
-            if os.path.exists(dest_video):
-                try:
-                    os.remove(dest_video)
-                except OSError:
-                    pass
+        ok_v = await _download_cdn_direct_first(
+            video_url,
+            dest_video,
+            proxy_url,
+            download_file_func,
+            validate_func=(lambda p: not is_valid_mp4_func or is_valid_mp4_func(p)),
+        )
+        if ok_v:
+            m_inf = {"title": m_track, "author": m_artist or ""} if m_track else None
+            return {
+                "file_path": dest_video,
+                "platform": "instagram",
+                "title": title or "Instagram Reels",
+                "author": author or "Instagram",
+                "filesize": os.path.getsize(dest_video),
+                "digg_count": 0,
+                "comment_count": 0,
+                "share_count": 0,
+                "music": m_track,
+                "music_info": m_inf,
+                "original_url": f"https://www.instagram.com/p/{shortcode}/"
+            }
 
     if not allow_photo or detected_video_post:
         raise Exception("instagram_video_unavailable")
@@ -1123,8 +1338,8 @@ async def _try_download_instagram_embed_media(
             dest = expected_paths[idx]
             tmp_dest = f"{dest}.part"
             try:
-                await download_file_func(u, tmp_dest, proxy=proxy_url)
-                if os.path.exists(tmp_dest) and os.path.getsize(tmp_dest) > 1000:
+                ok_s = await _download_cdn_direct_first(u, tmp_dest, proxy_url, download_file_func)
+                if ok_s:
                     os.replace(tmp_dest, dest)
                     album_photos[idx] = dest
             except Exception:
@@ -1197,8 +1412,8 @@ async def _try_download_instagram_embed_media(
     # Одиночное фото
     single_dest = f"{output_prefix}.jpg"
     try:
-        await download_file_func(img_urls[0], single_dest, proxy=proxy_url)
-        if os.path.exists(single_dest) and os.path.getsize(single_dest) > 1000:
+        ok_sp = await _download_cdn_direct_first(img_urls[0], single_dest, proxy_url, download_file_func)
+        if ok_sp:
             return {
                 "file_path": single_dest,
                 "is_photo": True,

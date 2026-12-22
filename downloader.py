@@ -399,7 +399,12 @@ async def download_file_from_url(
         headers["Origin"] = "https://www.instagram.com"
 
     session = await http_pool.get_http_session()
-    async with session.get(url, headers=headers, proxy=proxy, timeout=aiohttp.ClientTimeout(total=45)) as resp:
+    async with session.get(
+        url,
+        headers=headers,
+        proxy=proxy,
+        timeout=aiohttp.ClientTimeout(total=35, sock_connect=5, sock_read=12),
+    ) as resp:
         if resp.status != 200:
             raise Exception(f"HTTP {resp.status} while downloading video")
 
@@ -730,9 +735,8 @@ def _download_ytdlp_sync(
         'retries': 0 if plat == "instagram" else 2,
         'fragment_retries': 1 if plat == "instagram" else 2,
         'socket_timeout': socket_timeout,
-        'concurrent_fragment_downloads': 2,
+        'concurrent_fragment_downloads': 4 if plat == "instagram" else 2,
         'buffersize': 256 * 1024,
-        'http_chunk_size': 2 * 1024 * 1024,
         'overwrites': True,
         'http_headers': (
             {'Accept-Language': 'en-US,en;q=0.9'}
@@ -779,6 +783,9 @@ def _download_ytdlp_sync(
 
     if proxy:
         ydl_opts['proxy'] = proxy
+
+    if plat == "youtube":
+        ydl_opts['http_chunk_size'] = 10 * 1024 * 1024
 
     if has_cookies:
         ydl_opts['cookiefile'] = cookie_file

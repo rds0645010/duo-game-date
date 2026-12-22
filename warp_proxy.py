@@ -440,8 +440,8 @@ class WarpProxy:
                 logger.info("Запускаю WARP-прокси (%s): порт %s", transport, port)
                 warp_env = {
                     **os.environ,
-                    "GOMEMLIMIT": os.getenv("WARP_GOMEMLIMIT", "24MiB"),
-                    "GOGC": os.getenv("WARP_GOGC", "50"),
+                    "GOMEMLIMIT": os.getenv("WARP_GOMEMLIMIT", "40MiB"),
+                    "GOGC": os.getenv("WARP_GOGC", "100"),
                 }
                 self._proc = await asyncio.create_subprocess_exec(
                     *cmd,
