@@ -37,6 +37,7 @@ from downloader import (
     is_valid_mp4_file,
 )
 import warp_proxy
+import pot_provider
 import music_service
 import db
 import http_pool
@@ -425,7 +426,7 @@ async def upload_media_to_telegram(
             if is_audio:
                 sent = await bot.send_audio(
                     chat_id=chat_id,
-                    audio=FSInputFile(file_path),
+                    audio=FSInputFile(file_path, chunk_size=512 * 1024),
                     performer=performer,
                     title=title,
                     duration=duration,
@@ -439,7 +440,7 @@ async def upload_media_to_telegram(
             elif is_photo:
                 sent = await bot.send_photo(
                     chat_id=chat_id,
-                    photo=FSInputFile(file_path),
+                    photo=FSInputFile(file_path, chunk_size=512 * 1024),
                     caption=use_caption,
                     parse_mode=parse_mode,
                     disable_notification=True,
@@ -450,7 +451,7 @@ async def upload_media_to_telegram(
             else:
                 sent = await bot.send_video(
                     chat_id=chat_id,
-                    video=FSInputFile(file_path),
+                    video=FSInputFile(file_path, chunk_size=512 * 1024),
                     caption=use_caption,
                     parse_mode=parse_mode,
                     supports_streaming=True,
@@ -530,7 +531,7 @@ def create_progress_reporter(
         if downloaded == -1:
             if now - last_update >= 0.8:
                 last_update = now
-                text = "📤 <b>Отправляю в Telegram...</b>\n<code>[████████████] 100%</code>"
+                text = "⚙️ <b>Подготавливаю видео к отправке...</b>\n<code>[██████████░░] 85%</code>"
                 if text != last_rendered_text:
                     last_rendered_text = text
                     await safe_edit_status(msg=status_msg, text=text, inline_message_id=inline_message_id, reply_markup=reply_markup)
@@ -568,16 +569,18 @@ def create_progress_reporter(
             return
 
         if total > 0:
-            pct = min(100.0, max(0.0, (downloaded / total) * 100.0))
-            if (now - last_update < throttle_seconds) and abs(pct - last_rendered_pct) < 10 and pct < 100:
+            raw_pct = min(100.0, max(0.0, (downloaded / total) * 100.0))
+            # Масштабируем загрузку файла в 25%..80%, чтобы 100% не висело во время FFmpeg и выгрузки в Telegram
+            scaled_pct = min(80.0, 25.0 + 0.55 * raw_pct)
+            if (now - last_update < throttle_seconds) and abs(raw_pct - last_rendered_pct) < 10 and raw_pct < 100:
                 return
-            last_update, last_rendered_pct = now, pct
-            filled = int(round(12 * pct / 100.0))
+            last_update, last_rendered_pct = now, raw_pct
+            filled = int(round(12 * scaled_pct / 100.0))
             bar = "█" * filled + "░" * (12 - filled)
             cur_mb, tot_mb = downloaded / (1024 * 1024), total / (1024 * 1024)
             spd_str = f" • {speed / (1024 * 1024):.1f} МБ/с" if speed > 0 else ""
             eta_str = f"\n⏱ Осталось: ~{max(1, int(round(eta)))} сек" if eta > 0 else ""
-            text = f"{icon} <b>Скачиваю {label}...</b>\n<code>[{bar}] {int(pct)}%</code>\n📊 {cur_mb:.1f} из {tot_mb:.1f} МБ{spd_str}{eta_str}"
+            text = f"{icon} <b>Скачиваю {label}...</b>\n<code>[{bar}] {int(round(scaled_pct))}%</code>\n📊 {cur_mb:.1f} из {tot_mb:.1f} МБ{spd_str}{eta_str}"
             if text != last_rendered_text:
                 last_rendered_text = text
                 await safe_edit_status(msg=status_msg, text=text, inline_message_id=inline_message_id, reply_markup=reply_markup)
@@ -775,25 +778,55 @@ from routers.webapp_api import (  # noqa: E402
 # 🔄 ФОНОВЫЕ СЕРВИСЫ И ТОЧКА ВХОДА
 # ==========================================
 async def warm_up_warp():
+    try:
+        await http_pool.get_http_session()
+    except Exception as e:
+        logging.debug(f"HTTP pool pre-warm notice: {e}")
+
     status = warp_proxy.warp.status()
     if not status["enabled"]:
         logging.info("WARP отключён (WARP_ENABLED=false)")
-        return
-    if not status["supported"]:
+    elif not status["supported"]:
         logging.info("WARP не поддерживается на этой платформе — YouTube пойдёт напрямую")
-        return
+    else:
+        try:
+            ok = await warp_proxy.warp.ensure_ready()
+            if ok:
+                st = warp_proxy.warp.status()
+                logging.info(
+                    f"🌐 YouTube через WARP готов: IP {st['egress_ip']} ({st['egress_colo']}), "
+                    f"RAM ~{st['rss_mb']} МБ"
+                )
+            else:
+                logging.warning(f"WARP не поднялся: {warp_proxy.warp.status()['last_error']}")
+        except Exception as e:
+            logging.warning(f"WARP warm-up error: {e}")
+
+    # Предварительно загружаем bgutil-pot CLI и плагин (0 МБ RAM в простое), чтобы первый YouTube ролик не ждал скачивания
     try:
-        ok = await warp_proxy.warp.ensure_ready()
-        if ok:
-            st = warp_proxy.warp.status()
-            logging.info(
-                f"🌐 YouTube через WARP готов: IP {st['egress_ip']} ({st['egress_colo']}), "
-                f"RAM ~{st['rss_mb']} МБ"
-            )
-        else:
-            logging.warning(f"WARP не поднялся: {warp_proxy.warp.status()['last_error']}")
+        if pot_provider.pot.enabled and pot_provider.pot.supported:
+            await pot_provider.pot.ensure_ready()
     except Exception as e:
-        logging.warning(f"WARP warm-up error: {e}")
+        logging.warning(f"POT warm-up error: {e}")
+
+
+async def self_heal_loop(interval_seconds: int = 120):
+    """Фоновое самовосстановление WARP и POT-провайдера, чтобы первая ссылка после сбоя не ждала перезапуска."""
+    await asyncio.sleep(60)
+    while True:
+        try:
+            w_st = warp_proxy.warp.status()
+            if w_st["enabled"] and w_st["supported"] and not w_st["ready"]:
+                logging.info("🛠 Self-heal: перезапускаю WARP-туннель...")
+                await warp_proxy.warp.ensure_ready(timeout=30.0)
+            if pot_provider.pot.enabled and pot_provider.pot.supported and not pot_provider.pot.ready:
+                logging.info("🛠 Self-heal: восстанавливаю bgutil-pot CLI...")
+                await pot_provider.pot.ensure_ready(timeout=45.0)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logging.debug(f"self_heal_loop error: {e}")
+        await asyncio.sleep(interval_seconds)
 
 
 async def storage_janitor(interval_seconds: int = 900, max_age_seconds: int = 2 * 60 * 60):
@@ -873,6 +906,7 @@ async def main():
     keepalive_task = asyncio.create_task(keep_alive_ping())
     janitor_task = asyncio.create_task(storage_janitor())
     watchdog_task = asyncio.create_task(telemetry.ram_watchdog_loop(sys.modules[__name__]))
+    self_heal_task = asyncio.create_task(self_heal_loop())
     asyncio.create_task(warm_up_warp())
     telemetry.emit_event("startup", platform="system", mode="boot", status="ok")
 
@@ -922,7 +956,7 @@ async def main():
             while True:
                 await asyncio.sleep(3600)
     finally:
-        for t in (keepalive_task, janitor_task, watchdog_task):
+        for t in (keepalive_task, janitor_task, watchdog_task, self_heal_task):
             t.cancel()
         await http_pool.close_http_session()
         db.close_pg_pool()

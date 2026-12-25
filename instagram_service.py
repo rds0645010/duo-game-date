@@ -15,12 +15,20 @@ _IG_META_LOCK = threading.Lock()
 _LAST_DIAG: Dict[str, Any] = {}
 _CDN_DIRECT_FAIL_UNTIL = 0.0
 _CDN_DIRECT_COOLDOWN_SEC = 300.0
+_FAST_EMBED_SKIP_UNTIL = 0.0
+_FAST_EMBED_SKIP_SEC = 900.0
 
 
 def reset_cdn_direct_cooldown() -> None:
     """Сбрасывает паузу для прямого скачивания с Meta CDN."""
     global _CDN_DIRECT_FAIL_UNTIL
     _CDN_DIRECT_FAIL_UNTIL = 0.0
+
+
+def reset_fast_embed_skip() -> None:
+    """Сбрасывает паузу на fast_embed для Instagram Reels."""
+    global _FAST_EMBED_SKIP_UNTIL
+    _FAST_EMBED_SKIP_UNTIL = 0.0
 
 
 def _sanitize_ig_error(err: Any, max_len: int = 140) -> str:
@@ -686,6 +694,7 @@ async def _download_from_instagram_meta(
                     "title": title,
                     "author": author,
                     "filesize": os.path.getsize(dest),
+                    "duration": int(info.get("duration") or 0),
                     "digg_count": likes,
                     "comment_count": comments,
                     "share_count": 0,
@@ -878,6 +887,7 @@ async def _try_ytdlp_meta_direct_cdn(
             "title": title,
             "author": author,
             "filesize": size,
+            "duration": int(info.get("duration") or 0),
             "digg_count": likes,
             "comment_count": comments,
             "share_count": 0,
@@ -1037,20 +1047,27 @@ async def download_instagram(
     strategies = [("warp", warp_proxy_url), ("direct", "")] if warp_proxy_url else [("direct", "")]
 
     # 0b. Быстрый путь для публичных Reels: HTML через готовый WARP, MP4 напрямую с CDN (без фото-фолбэка)
+    global _FAST_EMBED_SKIP_UNTIL
+    use_embed_skip = getattr(download_file_func, "__module__", "") == "downloader"
     if is_reel and shortcode and download_file_func and warp_proxy_url:
-        fast_res = await _try_fast_reel_embed(
-            shortcode,
-            output_prefix,
-            clean_url,
-            warp_proxy_url,
-            download_file_func,
-            is_valid_mp4_func=is_valid_mp4_func,
-            progress_callback=progress_callback,
-        )
-        if fast_res:
-            _record_diag(True, path="fast_embed", elapsed_ms=_elapsed_ms(), attempts=attempts_log, has_cookies=bool(cookie_file))
-            return fast_res
-        attempts_log.append("fast_embed: miss")
+        if use_embed_skip and time.monotonic() < _FAST_EMBED_SKIP_UNTIL:
+            attempts_log.append("fast_embed: cooldown_skip")
+        else:
+            fast_res = await _try_fast_reel_embed(
+                shortcode,
+                output_prefix,
+                clean_url,
+                warp_proxy_url,
+                download_file_func,
+                is_valid_mp4_func=is_valid_mp4_func,
+                progress_callback=progress_callback,
+            )
+            if fast_res:
+                _record_diag(True, path="fast_embed", elapsed_ms=_elapsed_ms(), attempts=attempts_log, has_cookies=bool(cookie_file))
+                return fast_res
+            if use_embed_skip:
+                _FAST_EMBED_SKIP_UNTIL = time.monotonic() + _FAST_EMBED_SKIP_SEC
+            attempts_log.append("fast_embed: miss")
 
     # 0c. Split-plane для Reels/видео: метаданные Polaris через WARP, сам MP4/DASH напрямую с CDN
     allow_meta_split = (extract_meta_func is not None) or (

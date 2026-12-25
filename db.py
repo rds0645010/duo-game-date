@@ -522,11 +522,19 @@ def _init_postgres_schema(conn: _PgConnAdapter) -> None:
             mode TEXT DEFAULT '',
             status TEXT NOT NULL DEFAULT 'ok',
             duration_ms INTEGER DEFAULT 0,
+            video_duration_sec INTEGER DEFAULT 0,
+            download_ms INTEGER DEFAULT 0,
+            upload_ms INTEGER DEFAULT 0,
             size_bytes BIGINT DEFAULT 0,
             ram_mb REAL DEFAULT 0,
             error_code TEXT DEFAULT ''
         )
     """)
+    for col in ("video_duration_sec", "download_ms", "upload_ms"):
+        try:
+            cur.execute(f"ALTER TABLE analytics_events ADD COLUMN IF NOT EXISTS {col} INTEGER DEFAULT 0")
+        except Exception:
+            pass
     cur.execute("CREATE INDEX IF NOT EXISTS idx_analytics_day_ts ON analytics_events(day, ts)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_analytics_user_day ON analytics_events(user_id, day)")
     cur.execute("""
@@ -704,11 +712,23 @@ def _init_sqlite_schema(conn: sqlite3.Connection) -> None:
             mode TEXT DEFAULT '',
             status TEXT NOT NULL DEFAULT 'ok',
             duration_ms INTEGER DEFAULT 0,
+            video_duration_sec INTEGER DEFAULT 0,
+            download_ms INTEGER DEFAULT 0,
+            upload_ms INTEGER DEFAULT 0,
             size_bytes INTEGER DEFAULT 0,
             ram_mb REAL DEFAULT 0,
             error_code TEXT DEFAULT ''
         )
     """)
+    for ddl in (
+        "ALTER TABLE analytics_events ADD COLUMN video_duration_sec INTEGER DEFAULT 0",
+        "ALTER TABLE analytics_events ADD COLUMN download_ms INTEGER DEFAULT 0",
+        "ALTER TABLE analytics_events ADD COLUMN upload_ms INTEGER DEFAULT 0",
+    ):
+        try:
+            cursor.execute(ddl)
+        except Exception:
+            pass
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_analytics_day_ts ON analytics_events(day, ts)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_analytics_user_day ON analytics_events(user_id, day)")
     cursor.execute("""
@@ -842,6 +862,9 @@ def insert_analytics_event(
     error_code: str = "",
     ts: Optional[float] = None,
     db_path: str = None,
+    video_duration_sec: int = 0,
+    download_ms: int = 0,
+    upload_ms: int = 0,
 ) -> None:
     now_ts = float(ts if ts is not None else time.time())
     day_str = _utc_day(now_ts)
@@ -849,8 +872,8 @@ def insert_analytics_event(
         with get_db_connection(db_path) as conn:
             conn.execute("""
                 INSERT INTO analytics_events
-                (ts, day, user_id, event_type, platform, mode, status, duration_ms, size_bytes, ram_mb, error_code)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (ts, day, user_id, event_type, platform, mode, status, duration_ms, video_duration_sec, download_ms, upload_ms, size_bytes, ram_mb, error_code)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 now_ts,
                 day_str,
@@ -860,6 +883,9 @@ def insert_analytics_event(
                 str(mode or "")[:24].lower(),
                 str(status or "ok")[:24].lower(),
                 max(0, int(duration_ms or 0)),
+                max(0, int(video_duration_sec or 0)),
+                max(0, int(download_ms or 0)),
+                max(0, int(upload_ms or 0)),
                 max(0, int(size_bytes or 0)),
                 float(ram_mb or 0.0),
                 str(error_code or "")[:120],
@@ -1438,13 +1464,15 @@ def get_recent_analytics_events(limit: int = 30, db_path: str = None) -> List[Di
     try:
         with get_db_connection(db_path) as conn:
             rows = conn.execute("""
-                SELECT ts, user_id, event_type, platform, mode, status, duration_ms, size_bytes, ram_mb, error_code
+                SELECT ts, user_id, event_type, platform, mode, status, duration_ms,
+                       COALESCE(video_duration_sec, 0), COALESCE(download_ms, 0), COALESCE(upload_ms, 0),
+                       size_bytes, ram_mb, error_code
                 FROM analytics_events
                 ORDER BY ts DESC
                 LIMIT ?
             """, (lim,)).fetchall()
         out = []
-        for ts_v, uid, ev_t, plat, mode, status, dur_ms, sz_b, ram_v, err_c in rows:
+        for ts_v, uid, ev_t, plat, mode, status, dur_ms, vid_dur_s, dl_ms, up_ms, sz_b, ram_v, err_c in rows:
             t_f = float(ts_v or 0)
             out.append({
                 "ts": round(t_f, 1),
@@ -1455,6 +1483,9 @@ def get_recent_analytics_events(limit: int = 30, db_path: str = None) -> List[Di
                 "mode": str(mode or ""),
                 "status": str(status or ""),
                 "duration_ms": int(dur_ms or 0),
+                "video_duration_sec": int(vid_dur_s or 0),
+                "download_ms": int(dl_ms or 0),
+                "upload_ms": int(up_ms or 0),
                 "size_mb": round(int(sz_b or 0) / 1048576.0, 2),
                 "ram_mb": round(float(ram_v or 0.0), 1),
                 "error_code": str(err_c or ""),

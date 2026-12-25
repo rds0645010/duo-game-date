@@ -507,10 +507,41 @@ def _cleanup_prefix(output_prefix: str):
 
 
 _stale_cleanup_done = False
+_YTDLP_CACHE_DIR = os.path.join(DOWNLOAD_DIR, ".ytdlp_cache")
 
 # На 512 МБ нельзя допускать два одновременных YouTube-скачивания с FFmpeg.
 # TikTok/Instagram этот lock не трогают: они почти не используют RAM.
 _youtube_download_lock = asyncio.Lock()
+
+
+def _prune_ytdlp_cache(max_age_seconds: int = 24 * 60 * 60, max_total_bytes: int = 15 * 1024 * 1024):
+    """Ограничивает дисковый кэш yt-dlp player JS (0 МБ RAM, экономит 2-4с на каждом YouTube)."""
+    if not os.path.isdir(_YTDLP_CACHE_DIR):
+        return
+    now = time.time()
+    files = []
+    for root, _, names in os.walk(_YTDLP_CACHE_DIR):
+        for n in names:
+            p = os.path.join(root, n)
+            try:
+                st = os.stat(p)
+                if now - st.st_mtime > max_age_seconds:
+                    os.remove(p)
+                else:
+                    files.append((st.st_mtime, st.st_size, p))
+            except OSError:
+                pass
+    total = sum(sz for _, sz, _ in files)
+    if total > max_total_bytes:
+        files.sort(key=lambda x: x[0])
+        for _, sz, p in files:
+            if total <= max_total_bytes:
+                break
+            try:
+                os.remove(p)
+                total -= sz
+            except OSError:
+                pass
 
 
 def _cleanup_stale_downloads(max_age_seconds: int = 2 * 60 * 60):
@@ -528,6 +559,7 @@ def _cleanup_stale_downloads(max_age_seconds: int = 2 * 60 * 60):
                     os.remove(path)
             except OSError:
                 pass
+        _prune_ytdlp_cache()
     except OSError:
         pass
 
@@ -928,13 +960,21 @@ def _download_ytdlp_sync(
             f"best"
         )
 
+    yt_cache_dir = False
+    if plat == "youtube":
+        try:
+            os.makedirs(_YTDLP_CACHE_DIR, exist_ok=True)
+            yt_cache_dir = _YTDLP_CACHE_DIR
+        except OSError:
+            yt_cache_dir = False
+
     ydl_opts = {
         'outtmpl': out_tmpl,
         'format': format_spec,
         'quiet': True,
         'no_warnings': True,
         'noprogress': True,
-        'cachedir': False,
+        'cachedir': yt_cache_dir,
         'max_filesize': max_size_bytes,
         'geo_bypass': True,
         'nocheckcertificate': True,

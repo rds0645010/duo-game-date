@@ -421,7 +421,8 @@
       --label-mode: "Режим";
       --label-status: "Статус";
       --label-size: "Размер";
-      --label-dur: "Длит.";
+      --label-vid: "Видео";
+      --label-dur: "Время бота";
       --label-ram: "RAM";
       --label-err: "Ошибка";
     }
@@ -497,9 +498,10 @@
       table.data-table td:nth-child(3)::before { content: var(--label-mode) ": "; }
       table.data-table td:nth-child(4)::before { content: var(--label-status) ": "; }
       table.data-table td:nth-child(5)::before { content: var(--label-size) ": "; }
-      table.data-table td:nth-child(6)::before { content: var(--label-dur) ": "; }
-      table.data-table td:nth-child(7)::before { content: var(--label-ram) ": "; }
-      table.data-table td:nth-child(8)::before { content: var(--label-err) ": "; }
+      table.data-table td:nth-child(6)::before { content: var(--label-vid) ": "; }
+      table.data-table td:nth-child(7)::before { content: var(--label-dur) ": "; }
+      table.data-table td:nth-child(8)::before { content: var(--label-ram) ": "; }
+      table.data-table td:nth-child(9)::before { content: var(--label-err) ": "; }
     }
 
     .logs-box {
@@ -774,7 +776,8 @@
                 <th>Режим</th>
                 <th>Статус</th>
                 <th>Размер</th>
-                <th>Длит.</th>
+                <th>Видео</th>
+                <th>Время бота</th>
                 <th>RAM</th>
                 <th>Ошибка</th>
               </tr>
@@ -1121,13 +1124,35 @@
         });
       }
 
+      function fmtMediaDur(sec) {
+        const s = Math.max(0, Math.round(Number(sec) || 0));
+        if (!s) return "—";
+        const h = Math.floor(s / 3600);
+        const m = Math.floor((s % 3600) / 60);
+        const r = s % 60;
+        const rs = r < 10 ? "0" + r : String(r);
+        if (h > 0) return h + ":" + (m < 10 ? "0" + m : m) + ":" + rs;
+        return m + ":" + rs;
+      }
+
+      function fmtBotTime(ev) {
+        if (!ev || !ev.duration_ms) return "—";
+        let out = (ev.duration_ms / 1000).toFixed(1) + "с";
+        const dl = Number(ev.download_ms) || 0;
+        const up = Number(ev.upload_ms) || 0;
+        if (dl > 0 || up > 0) {
+          out += " (⬇" + (dl / 1000).toFixed(1) + " / ⬆" + (up / 1000).toFixed(1) + ")";
+        }
+        return out;
+      }
+
       function renderEvents(events) {
         const tbody = el("events-tbody");
         clearNode(tbody);
         if (!events.length) {
           const tr = makeEl("tr");
           const td = makeEl("td", "", "Пока нет событий.");
-          td.colSpan = 8;
+          td.colSpan = 9;
           tr.appendChild(td);
           tbody.appendChild(tr);
           return;
@@ -1144,7 +1169,8 @@
           tr.appendChild(stTd);
 
           tr.appendChild(makeEl("td", "", (ev.size_mb || 0) + " МБ"));
-          tr.appendChild(makeEl("td", "", ev.duration_ms ? (ev.duration_ms / 1000).toFixed(1) + "с" : "—"));
+          tr.appendChild(makeEl("td", "", fmtMediaDur(ev.video_duration_sec)));
+          tr.appendChild(makeEl("td", "", fmtBotTime(ev)));
           tr.appendChild(makeEl("td", "", (ev.ram_mb || 0) + " МБ"));
           tr.appendChild(makeEl("td", "err-cell", ev.error_code || "—"));
           tbody.appendChild(tr);

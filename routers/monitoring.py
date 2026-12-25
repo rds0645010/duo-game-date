@@ -22,7 +22,9 @@ from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo
 
 import telemetry
 import warp_proxy
+import pot_provider
 import youtube_service
+import instagram_service
 import db
 from . import app as _app
 
@@ -412,7 +414,9 @@ async def handle_admin_overview(request: web.Request) -> web.Response:
         "storage": st_db,
         "storage_backend": st_db["backend"],
         "warp": warp_proxy.warp.status(),
+        "pot": pot_provider.pot.status(),
         "youtube": youtube_service.get_last_diagnostic(),
+        "instagram": instagram_service.get_last_diagnostic(),
         "summaries": summaries,
         "recent_events": a.get_recent_analytics_events(30),
         "server_time": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),

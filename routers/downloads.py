@@ -216,8 +216,9 @@ def format_friendly_error(e: Exception, platform: str = "") -> str:
         return f"❌ <b>Не удалось скачать видео.</b>\n\n⚠️ Детали: <code>{html.escape(str(e)[:150])}</code>"
 
 
-async def process_video_download(message: types.Message, url: str):
+async def process_video_download(message: types.Message, url: str, received_ts: float = None):
     a = _app()
+    t_start = received_ts if received_ts is not None else time.monotonic()
     clean_url = extract_url(url) or url
     platform = detect_platform(clean_url)
     logging.info(f"🚀 [СКАЧИВАНИЕ] Старт: {clean_url} (платформа: {platform}, от user: {message.from_user.id})")
@@ -256,7 +257,7 @@ async def process_video_download(message: types.Message, url: str):
             p_lines.append(f"📱 <b>Источник:</b> {plat_esc}\n✨ <i>Скачано через @duo_play_date_bot (мгновенно из кэша ⚡)</i>")
             try:
                 await message.answer_photo(photo=f_id, caption="\n\n".join(p_lines), reply_markup=None, parse_mode="HTML")
-                telemetry.emit_event("download", user_id=user_id, platform=cached.get("platform") or platform, mode="pm", status="cache_hit")
+                telemetry.emit_event("download", user_id=user_id, platform=cached.get("platform") or platform, mode="pm", status="cache_hit", duration_ms=int((time.monotonic() - t_start) * 1000))
                 return
             except Exception as e:
                 logging.warning(f"Failed to send cached photo file_id {f_id}: {e}")
@@ -275,7 +276,7 @@ async def process_video_download(message: types.Message, url: str):
                     reply_markup=None,
                     parse_mode="HTML",
                 )
-                telemetry.emit_event("download", user_id=user_id, platform=cached.get("platform") or platform, mode="pm", status="cache_hit")
+                telemetry.emit_event("download", user_id=user_id, platform=cached.get("platform") or platform, mode="pm", status="cache_hit", duration_ms=int((time.monotonic() - t_start) * 1000))
                 return
             except Exception as e:
                 logging.warning(f"Failed to send cached audio file_id {f_id}: {e}")
@@ -292,7 +293,7 @@ async def process_video_download(message: types.Message, url: str):
             v_lines.append(f"📱 <b>Источник:</b> {plat_esc}\n✨ <i>Скачано через @duo_play_date_bot без водяных знаков и рекламы (мгновенно из кэша ⚡)</i>")
             try:
                 await message.answer_video(video=f_id, caption="\n\n".join(v_lines), reply_markup=None, parse_mode="HTML")
-                telemetry.emit_event("download", user_id=user_id, platform=cached.get("platform") or platform, mode="pm", status="cache_hit")
+                telemetry.emit_event("download", user_id=user_id, platform=cached.get("platform") or platform, mode="pm", status="cache_hit", duration_ms=int((time.monotonic() - t_start) * 1000))
                 return
             except Exception as e:
                 logging.warning(f"Failed to send cached video file_id {f_id}: {e}")
@@ -318,7 +319,8 @@ async def process_video_download(message: types.Message, url: str):
     sem_held = False
     res = None
     file_size = 0
-    t_start = time.monotonic()
+    dl_ms = 0
+    upload_ms = 0
     dl_marked = False
 
     try:
@@ -368,7 +370,9 @@ async def process_video_download(message: types.Message, url: str):
         telemetry.mark_download_start(f"pm:{target_platform}")
         dl_marked = True
         progress_cb = a.create_progress_reporter(status_msg, c_info)
+        t_dl0 = time.monotonic()
         res = await download_video(clean_url, user_id, progress_callback=progress_cb)
+        dl_ms = int((time.monotonic() - t_dl0) * 1000)
         if not res or not isinstance(res, dict):
             await a.safe_edit_status(
                 status_msg,
@@ -463,15 +467,14 @@ async def process_video_download(message: types.Message, url: str):
 
         # 2. Аудио (Spotify, SoundCloud, музыка, подкаст > 50MB)
         if res.get("is_audio"):
-            try:
-                await a.bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.UPLOAD_VOICE)
-            except Exception:
-                pass
             file_size_mb = round(file_size / (1024 * 1024), 1)
-            await a.safe_edit_status(
-                status_msg,
-                f"🎵 <b>Отправляю трек в Telegram ({file_size_mb} МБ)...</b>\n<code>[████████████] 100%</code>",
+            audio_edit_task = a.track_background_task(
+                a.safe_edit_status(
+                    status_msg,
+                    f"🎵 <b>Отправляю трек в Telegram ({file_size_mb} МБ)...</b>\n<code>[███████████░] 90%</code>",
+                )
             )
+            a.track_background_task(a.bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.UPLOAD_VOICE))
             is_music_source = res.get("platform") in ("spotify", "soundcloud", "music")
             performer = res.get("performer") or author_raw or "Исполнитель"
             track_title = res.get("title") or title_raw or "Трек"
@@ -491,8 +494,9 @@ async def process_video_download(message: types.Message, url: str):
                 )
             thumb_path = res.get("thumbnail_path")
             thumb_input = FSInputFile(thumb_path) if (thumb_path and os.path.exists(thumb_path)) else None
+            t_up0 = time.monotonic()
             sent = await message.answer_audio(
-                audio=FSInputFile(file_path),
+                audio=FSInputFile(file_path, chunk_size=512 * 1024),
                 caption=audio_caption,
                 title=track_title[:80],
                 performer=performer[:50],
@@ -501,6 +505,9 @@ async def process_video_download(message: types.Message, url: str):
                 reply_markup=None,
                 parse_mode="HTML",
             )
+            upload_ms = int((time.monotonic() - t_up0) * 1000)
+            if audio_edit_task and not audio_edit_task.done():
+                audio_edit_task.cancel()
             if sent and sent.audio:
                 a._safe_remove(file_path)
                 a._safe_remove(thumb_path)
@@ -529,6 +536,9 @@ async def process_video_download(message: types.Message, url: str):
                 mode="pm",
                 status="ok",
                 duration_ms=int((time.monotonic() - t_start) * 1000),
+                video_duration_sec=int(res.get("duration") or 0),
+                download_ms=dl_ms,
+                upload_ms=upload_ms,
                 size_bytes=file_size,
             )
             return
@@ -542,14 +552,13 @@ async def process_video_download(message: types.Message, url: str):
 
         # 3. Одиночное фото
         if res.get("is_photo"):
-            await a.safe_edit_status(
-                status_msg,
-                "📸 <b>Отправляю фото в Telegram...</b>\n<code>[████████████] 100%</code>",
+            photo_edit_task = a.track_background_task(
+                a.safe_edit_status(
+                    status_msg,
+                    "📸 <b>Отправляю фото в Telegram...</b>\n<code>[███████████░] 90%</code>",
+                )
             )
-            try:
-                await a.bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.UPLOAD_PHOTO)
-            except Exception:
-                pass
+            a.track_background_task(a.bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.UPLOAD_PHOTO))
             plat_disp = "Instagram" if res.get("platform") == "instagram" else ("TikTok" if res.get("platform") == "tiktok" else "Медиа")
             p_lines = []
             desc_line = a.format_description_line(res.get("title") or "", is_photo=True)
@@ -561,12 +570,16 @@ async def process_video_download(message: types.Message, url: str):
             if m_line:
                 p_lines.append(m_line)
             p_lines.append(f"📱 <b>Источник:</b> {plat_disp}\n✨ <i>Скачано через @duo_play_date_bot</i>")
+            t_up0 = time.monotonic()
             sent = await message.answer_photo(
-                photo=FSInputFile(file_path),
+                photo=FSInputFile(file_path, chunk_size=512 * 1024),
                 caption="\n\n".join(p_lines),
                 reply_markup=None,
                 parse_mode="HTML",
             )
+            upload_ms = int((time.monotonic() - t_up0) * 1000)
+            if photo_edit_task and not photo_edit_task.done():
+                photo_edit_task.cancel()
             if sent and sent.photo:
                 a._safe_remove(file_path)
             try:
@@ -594,6 +607,8 @@ async def process_video_download(message: types.Message, url: str):
                 mode="pm",
                 status="ok",
                 duration_ms=int((time.monotonic() - t_start) * 1000),
+                download_ms=dl_ms,
+                upload_ms=upload_ms,
                 size_bytes=file_size,
             )
             return
@@ -609,14 +624,13 @@ async def process_video_download(message: types.Message, url: str):
             return
 
         file_size_mb = round(file_size / (1024 * 1024), 1)
-        await a.safe_edit_status(
-            status_msg,
-            f"🎬 <b>Отправляю чистое видео ({file_size_mb} МБ)...</b>\n<code>[████████████] 100%</code>",
+        video_edit_task = a.track_background_task(
+            a.safe_edit_status(
+                status_msg,
+                f"🎬 <b>Отправляю чистое видео ({file_size_mb} МБ)...</b>\n<code>[███████████░] 90%</code>",
+            )
         )
-        try:
-            await a.bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.UPLOAD_VIDEO)
-        except Exception:
-            pass
+        a.track_background_task(a.bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.UPLOAD_VIDEO))
 
         v_lines = []
         desc_line = a.format_description_line(res.get("title") or "", is_photo=False)
@@ -644,8 +658,9 @@ async def process_video_download(message: types.Message, url: str):
         sent = None
         use_plain_caption = False
         last_send_err = None
+        t_up0 = time.monotonic()
         for attempt in range(1, 3):
-            video_input = FSInputFile(file_path)
+            video_input = FSInputFile(file_path, chunk_size=512 * 1024)
             try:
                 if use_plain_caption:
                     sent = await a.bot.send_video(
@@ -689,11 +704,15 @@ async def process_video_download(message: types.Message, url: str):
                     logging.warning(f"send_video attempt {attempt} failed ({send_err}), retrying once...")
                     await a.safe_edit_status(
                         status_msg,
-                        f"🎬 <b>Повторяю отправку видео ({file_size_mb} МБ)...</b>\n<code>[████████████] 100%</code>",
+                        f"🎬 <b>Повторяю отправку видео ({file_size_mb} МБ)...</b>\n<code>[███████████░] 90%</code>",
                     )
                     await asyncio.sleep(1.0)
                     continue
                 raise last_send_err
+
+        upload_ms = int((time.monotonic() - t_up0) * 1000)
+        if video_edit_task and not video_edit_task.done():
+            video_edit_task.cancel()
 
         if sent and sent.video and sent.video.file_id:
             a._safe_remove(file_path)
@@ -723,6 +742,9 @@ async def process_video_download(message: types.Message, url: str):
             mode="pm",
             status="ok",
             duration_ms=int((time.monotonic() - t_start) * 1000),
+            video_duration_sec=int(res.get("duration") or 0),
+            download_ms=dl_ms,
+            upload_ms=upload_ms,
             size_bytes=file_size,
         )
 
@@ -824,8 +846,9 @@ async def handle_text_messages(message: types.Message):
         _user_last_download_ts[user_id] = now
 
         _user_active_downloads[user_id] = _user_active_downloads.get(user_id, 0) + 1
+        t_recv = time.monotonic()
         try:
-            await process_video_download(message, url)
+            await process_video_download(message, url, received_ts=t_recv)
         finally:
             _user_active_downloads[user_id] = max(0, _user_active_downloads.get(user_id, 0) - 1)
         return

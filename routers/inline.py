@@ -276,6 +276,10 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
     _active_inline_jobs.add(job_key)
 
     try:
+        t_start = time.monotonic()
+        dl_ms = 0
+        upload_ms = 0
+        t_up0 = 0.0
         url = a.get_dl_token_url(token)
         if not url:
             try:
@@ -294,7 +298,6 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
         plat_source = c_info.get("platform", "").capitalize() or "Медиа"
         target_platform = c_info.get("platform") or detect_platform(url) or "other"
         is_heavy = target_platform in ("youtube", "spotify", "soundcloud", "music")
-        t_start = time.monotonic()
         dl_size = 0
         dl_marked = False
 
@@ -351,7 +354,9 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
                     heavy_sem_acquired = True
                 telemetry.mark_download_start(f"inline:{target_platform}")
                 dl_marked = True
+                t_dl0 = time.monotonic()
                 res = await download_video(url, user_id, progress_callback=progress_cb)
+                dl_ms = int((time.monotonic() - t_dl0) * 1000)
                 if status_25_task and not status_25_task.done():
                     status_25_task.cancel()
                 if res and isinstance(res, dict) and res.get("file_path") and os.path.exists(res["file_path"]):
@@ -455,7 +460,7 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
                             inline_message_id=inline_message_id,
                             text=(
                                 f"📤 <b>Отправляю {p_noun} в чат...</b>\n"
-                                f"<code>[████████████] 100%</code>"
+                                f"<code>[███████████░] 90%</code>"
                             ),
                             reply_markup=loading_kb,
                         )
@@ -468,6 +473,7 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
                     if is_photo and a.is_instagram_reel_url(url):
                         raise Exception("instagram_video_unavailable")
 
+                    t_up0 = time.monotonic()
                     file_id = await a.upload_media_to_telegram(
                         res["file_path"],
                         is_photo=is_photo,
@@ -478,6 +484,7 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
                         performer=res.get("performer", ""),
                         duration=int(res.get("duration", 0)),
                     )
+                    upload_ms = int((time.monotonic() - t_up0) * 1000)
                     if status_100_task and not status_100_task.done():
                         status_100_task.cancel()
                     if file_id:
@@ -637,6 +644,7 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
                         parse_mode="HTML" if caption else None,
                         supports_streaming=True,
                     )
+                t_emm0 = time.monotonic()
                 try:
                     await a.bot.edit_message_media(
                         inline_message_id=inline_message_id,
@@ -653,6 +661,7 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
                         )
                     else:
                         raise emm_err
+                upload_ms += int((time.monotonic() - t_emm0) * 1000)
                 logging.info(f"Successfully replaced inline message {inline_message_id} with media!")
                 if pending_cache_write:
                     c_url, c_fid, c_mtype, c_title, c_plat, c_author, c_music, c_music_info = pending_cache_write
@@ -676,6 +685,9 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
                     mode="inline",
                     status="cache_hit" if was_cache_hit else "ok",
                     duration_ms=int((time.monotonic() - t_start) * 1000),
+                    video_duration_sec=int((res or {}).get("duration") or 0),
+                    download_ms=dl_ms,
+                    upload_ms=upload_ms,
                     size_bytes=dl_size,
                 )
             except Exception as edit_err:

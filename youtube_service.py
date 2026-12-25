@@ -395,6 +395,61 @@ async def download_youtube(
                                 )
                                 reset_sticky_strategy()
                             break
+        elif strategies:
+            # 0b. Холодный старт после деплоя/перезапуска: если в БД уже есть валидные auth-куки,
+            # сразу пробуем warp/первую стратегию + cookies + POT, не теряя 15-20с на анонимный перебор.
+            try:
+                import downloader as _dl_fast
+                cd = _dl_fast.get_cookies_diagnostics("youtube") if hasattr(_dl_fast, "get_cookies_diagnostics") else {}
+                if cd.get("auth_cookies_present") and not cd.get("expired_auth_count"):
+                    import pot_provider as _pot_fast
+                    pot_ok = False
+                    try:
+                        pot_ok = await _pot_fast.pot.ensure_ready()
+                    except Exception:
+                        pot_ok = False
+                    fc_name, fc_proxy = strategies[0]
+                    for height in heights:
+                        try:
+                            res, err_obj, too_big = await _attempt_download(
+                                height,
+                                fc_name,
+                                fc_proxy,
+                                use_cookies=True,
+                                extractor_args=None,
+                                audio_only=False,
+                            )
+                            if too_big:
+                                size_error = True
+                                continue
+                            if res:
+                                _remember_working_mode(fc_name, "default", True, None)
+                                _record_diag(
+                                    True,
+                                    strategy=fc_name,
+                                    client="default",
+                                    cookies=True,
+                                    pot_ready=pot_ok,
+                                    height=height,
+                                    fast_cookie_start=True,
+                                    attempts=attempts_log,
+                                )
+                                return res
+                            break
+                        except Exception as fc_err:
+                            if "file_too_large" in str(fc_err).lower():
+                                size_error = True
+                                continue
+                            if _is_permanent_error(fc_err):
+                                last_error = fc_err
+                                is_unavailable_permanently = True
+                            else:
+                                attempts_log.append(
+                                    f"fast_cookie/{fc_name}: {sanitize_yt_error(fc_err, 80)}"
+                                )
+                            break
+            except Exception as fc_outer:
+                logger.debug(f"[YouTube] fast cookie start skipped: {fc_outer}")
 
     for strategy_name, strategy_proxy in list(strategies):
         if strategy_name == "warp" and warp_dead:
