@@ -1,13 +1,55 @@
 import os
 import re
+import time
 import asyncio
 import logging
+import threading
 import aiohttp
 from typing import Optional, Dict, Any, List
 
 import http_pool
 
 logger = logging.getLogger("instagram_service")
+
+_IG_META_LOCK = threading.Lock()
+_LAST_DIAG: Dict[str, Any] = {}
+_CDN_DIRECT_FAIL_UNTIL = 0.0
+_CDN_DIRECT_COOLDOWN_SEC = 300.0
+
+
+def reset_cdn_direct_cooldown() -> None:
+    """Сбрасывает паузу для прямого скачивания с Meta CDN."""
+    global _CDN_DIRECT_FAIL_UNTIL
+    _CDN_DIRECT_FAIL_UNTIL = 0.0
+
+
+def _sanitize_ig_error(err: Any, max_len: int = 140) -> str:
+    if err is None:
+        return ""
+    s = str(err)
+    s = re.sub(r'\x1b\[[0-9;]*m', '', s)
+    s = re.sub(r'https?://\S+', '<url>', s)
+    s = re.sub(
+        r'(?i)\b(sessionid|cookie|cookies|token|proxy|authorization)(\s*[:=]\s*)([^\s,;]+)',
+        r'\1\2<redacted>',
+        s,
+    )
+    s = re.sub(r'\s+', ' ', s).strip()
+    return s[:max_len]
+
+
+def get_last_diagnostic() -> Dict[str, Any]:
+    """Возвращает санитизированную сводку последней попытки Instagram (без URL и секретов)."""
+    return dict(_LAST_DIAG)
+
+
+def _record_diag(ok: bool, **fields: Any) -> None:
+    global _LAST_DIAG
+    diag: Dict[str, Any] = {"ok": bool(ok), "at": time.strftime("%Y-%m-%d %H:%M:%S")}
+    diag.update(fields)
+    if "attempts" in diag and isinstance(diag["attempts"], list):
+        diag["attempts"] = list(diag["attempts"])[-6:]
+    _LAST_DIAG = diag
 
 # Regex для Instagram (Reels, Posts, Stories/Share, TV, профильные /username/reel/...)
 INSTAGRAM_REGEX = re.compile(
@@ -338,8 +380,8 @@ def _extract_instagram_metadata_sync(url: str, proxy_url: str = None, cookie_fil
         'skip_download': True,
         'extract_flat': False,
         'cachedir': False,
-        'retries': 0,
-        'socket_timeout': 6,
+        'retries': 1,
+        'socket_timeout': 8,
         'http_headers': {
             'User-Agent': EMBED_HEADERS["User-Agent"],
             'Accept-Language': 'en-US,en;q=0.9',
@@ -357,30 +399,32 @@ def _extract_instagram_metadata_sync(url: str, proxy_url: str = None, cookie_fil
         pass
 
     captured_data = {}
-    orig_extract = InstagramIE._real_extract
-    def _patched_extract(self, u):
-        orig_raise = self.raise_no_formats
-        self.raise_no_formats = lambda *a, **kw: None
-        try:
-            res = orig_extract(self, u)
-            captured_data["result"] = res
-            return res
-        finally:
-            self.raise_no_formats = orig_raise
+    with _IG_META_LOCK:
+        orig_extract = InstagramIE._real_extract
 
-    InstagramIE._real_extract = _patched_extract
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        def _patched_extract(self, u):
+            orig_raise = self.raise_no_formats
+            self.raise_no_formats = lambda *a, **kw: None
             try:
-                ydl.extract_info(url, download=False)
-            except Exception:
-                pass
-        return captured_data.get("result")
-    except Exception as e:
-        logger.debug(f"Instagram yt-dlp metadata error: {e}")
-        return captured_data.get("result")
-    finally:
-        InstagramIE._real_extract = orig_extract
+                res = orig_extract(self, u)
+                captured_data["result"] = res
+                return res
+            finally:
+                self.raise_no_formats = orig_raise
+
+        InstagramIE._real_extract = _patched_extract
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                try:
+                    ydl.extract_info(url, download=False)
+                except Exception:
+                    pass
+            return captured_data.get("result")
+        except Exception as e:
+            logger.debug(f"Instagram yt-dlp metadata error: {e}")
+            return captured_data.get("result")
+        finally:
+            InstagramIE._real_extract = orig_extract
 
 
 async def _download_from_instagram_meta(
@@ -683,9 +727,17 @@ async def _download_cdn_direct_first(
 ) -> bool:
     """
     Скачивает файл с CDN Instagram напрямую (без bottlenecks userspace WARP);
-    при неудаче автоматически откатывается на локальный WARP-прокси.
+    при неудаче автоматически откатывается на локальный WARP-прокси и запоминает
+    кратковременный cooldown для реального downloader, чтобы не терять 5-10с на каждом ролике.
     """
-    proxies = [None, warp_proxy_url] if warp_proxy_url else [None]
+    global _CDN_DIRECT_FAIL_UNTIL
+    use_cooldown = bool(warp_proxy_url) and getattr(download_file_func, "__module__", "") == "downloader"
+    if use_cooldown and time.monotonic() < _CDN_DIRECT_FAIL_UNTIL:
+        proxies = [warp_proxy_url, None]
+    else:
+        proxies = [None, warp_proxy_url] if warp_proxy_url else [None]
+
+    direct_failed = False
     for cur_proxy in proxies:
         try:
             try:
@@ -697,8 +749,12 @@ async def _download_cdn_direct_first(
             else:
                 valid = bool(os.path.exists(dest) and os.path.getsize(dest) > 1000)
             if valid:
+                if use_cooldown and cur_proxy is not None and direct_failed:
+                    _CDN_DIRECT_FAIL_UNTIL = time.monotonic() + _CDN_DIRECT_COOLDOWN_SEC
                 return True
         except Exception as e:
+            if cur_proxy is None:
+                direct_failed = True
             logger.debug(f"[Instagram] CDN download failed (proxy={'warp' if cur_proxy else 'direct'}): {e}")
         if os.path.exists(dest):
             try:
@@ -869,7 +925,7 @@ async def _try_fast_reel_embed(
             embed_url,
             headers=EMBED_HEADERS,
             proxy=warp_proxy_url,
-            timeout=aiohttp.ClientTimeout(total=1.8, sock_connect=1.4),
+            timeout=aiohttp.ClientTimeout(total=3.0, sock_connect=2.2),
         ) as resp:
             if resp.status != 200:
                 return None
@@ -956,6 +1012,12 @@ async def download_instagram(
         import tempfile, uuid
         output_prefix = os.path.join(tempfile.gettempdir(), f"ig_{uuid.uuid4().hex[:8]}")
     loop = asyncio.get_running_loop()
+    t0 = time.monotonic()
+    attempts_log: List[str] = []
+    warp_meta_tried = False
+
+    def _elapsed_ms() -> int:
+        return int((time.monotonic() - t0) * 1000)
 
     # Используем уже поднятый WARP первым (не вызываем ensure_ready!), direct оставляем как резервный fallback
     warp_proxy_url = warp_proxy_module.warp.proxy_url if (warp_proxy_module and hasattr(warp_proxy_module, "warp")) else None
@@ -986,13 +1048,16 @@ async def download_instagram(
             progress_callback=progress_callback,
         )
         if fast_res:
+            _record_diag(True, path="fast_embed", elapsed_ms=_elapsed_ms(), attempts=attempts_log, has_cookies=bool(cookie_file))
             return fast_res
+        attempts_log.append("fast_embed: miss")
 
     # 0c. Split-plane для Reels/видео: метаданные Polaris через WARP, сам MP4/DASH напрямую с CDN
     allow_meta_split = (extract_meta_func is not None) or (
         getattr(ytdlp_sync_func, "__module__", "") == "downloader"
     )
     if is_reel and allow_meta_split and download_file_func and warp_proxy_url:
+        warp_meta_tried = True
         split_res = await _try_ytdlp_meta_direct_cdn(
             clean_url,
             output_prefix,
@@ -1004,7 +1069,9 @@ async def download_instagram(
             extract_meta_func=extract_meta_func,
         )
         if split_res:
+            _record_diag(True, path="split_plane", elapsed_ms=_elapsed_ms(), attempts=attempts_log, has_cookies=bool(cookie_file))
             return split_res
+        attempts_log.append("split_plane: miss")
 
     last_error = None
     no_video = False
@@ -1027,13 +1094,16 @@ async def download_instagram(
                     )
                     if media_res:
                         logger.info(f"✅ [Instagram] Фото/карусель получена через {strategy_name}")
+                        _record_diag(True, path=f"meta_{strategy_name}", elapsed_ms=_elapsed_ms(), attempts=attempts_log, has_cookies=bool(cookie_file))
                         return media_res
             except Exception as e:
+                attempts_log.append(f"meta_{strategy_name}: {_sanitize_ig_error(e, 70)}")
                 logger.debug(f"[Instagram] Metadata {strategy_name} error: {e}")
 
     async def _run_ytdlp_pass(use_cookies_flag: bool) -> Optional[Dict[str, Any]]:
         nonlocal last_error, no_video
-        for strategy_name, strategy_proxy in strategies:
+        pass_strategies = strategies
+        for strategy_name, strategy_proxy in pass_strategies:
             try:
                 socket_timeout = 7
                 res = await asyncio.to_thread(
@@ -1051,6 +1121,9 @@ async def download_instagram(
             except Exception as e:
                 last_error = e
                 err_str = str(e).lower()
+                attempts_log.append(
+                    f"ytdlp_{strategy_name}{'(c)' if use_cookies_flag else ''}: {_sanitize_ig_error(e, 70)}"
+                )
                 logger.warning(f"[Instagram] {strategy_name} (cookies={use_cookies_flag}) download failed: {e}")
                 if not is_reel and any(k in err_str for k in [
                     "no video in this post",
@@ -1067,10 +1140,19 @@ async def download_instagram(
                     break
                 if "checkpoint_required" in err_str:
                     break
+                if (
+                    not use_cookies_flag
+                    and warp_meta_tried
+                    and strategy_name == "warp"
+                    and cookie_file
+                    and any(k in err_str for k in ("login", "logged-in", "empty media response", "rate-limit", "rate limit", "certain audiences", "age-restricted"))
+                ):
+                    break
                 continue
 
             if not res or not res.get("file_path"):
                 last_error = Exception("empty download result")
+                attempts_log.append(f"ytdlp_{strategy_name}{'(c)' if use_cookies_flag else ''}: empty")
                 continue
 
             size = res.get("filesize") or 0
@@ -1109,6 +1191,7 @@ async def download_instagram(
     # 2. Сначала пробуем yt-dlp анонимно (без cookies), чтобы публичные ролики не нагружали сессию и не вызывали checkpoint
     yt_res = await _run_ytdlp_pass(False)
     if yt_res:
+        _record_diag(True, path="ytdlp_anon", elapsed_ms=_elapsed_ms(), attempts=attempts_log, has_cookies=bool(cookie_file))
         return yt_res
 
     anon_error = last_error
@@ -1121,6 +1204,7 @@ async def download_instagram(
         logger.info("[Instagram] Анонимно не удалось, пробую yt-dlp с cookies (для 18+/закрытых постов)...")
         yt_cookie_res = await _run_ytdlp_pass(True)
         if yt_cookie_res:
+            _record_diag(True, path="ytdlp_cookies", elapsed_ms=_elapsed_ms(), attempts=attempts_log, has_cookies=True)
             return yt_cookie_res
         if anon_error and last_error and "400" in str(last_error).lower() and "bad request" in str(last_error).lower():
             # Сохраняем исходную причину (например 18+ / login_required), если cookies протухли с HTTP 400
@@ -1144,8 +1228,10 @@ async def download_instagram(
                     )
                     if media_res:
                         logger.info(f"✅ [Instagram] Фото/карусель получена через {strategy_name} (фоллбэк)")
+                        _record_diag(True, path=f"meta_cookies_{strategy_name}", elapsed_ms=_elapsed_ms(), attempts=attempts_log, has_cookies=True)
                         return media_res
             except Exception as e:
+                attempts_log.append(f"meta_c_{strategy_name}: {_sanitize_ig_error(e, 70)}")
                 logger.debug(f"[Instagram] Metadata fallback {strategy_name} error: {e}")
 
     # 4. Резервный Embed-фоллбэк (для Reels фото строго запрещено!)
@@ -1162,8 +1248,10 @@ async def download_instagram(
                 ffmpeg_path=ffmpeg_path
             )
             if media_res:
+                _record_diag(True, path="embed_fallback", elapsed_ms=_elapsed_ms(), attempts=attempts_log, has_cookies=bool(cookie_file))
                 return media_res
         except Exception as fb_err:
+            attempts_log.append(f"embed_fb: {_sanitize_ig_error(fb_err, 70)}")
             logger.warning(f"Instagram embed fallback failed: {fb_err}")
             last_error = last_error or fb_err
 
@@ -1173,13 +1261,17 @@ async def download_instagram(
         "rate limit", "media cannot be found", "not granting access",
         "checkpoint_required", "restricted video"
     ])
+    safe_err = _sanitize_ig_error(last_error, 140)
     if is_login_wall:
+        _record_diag(False, path="failed", error=f"login_required: {safe_err}", elapsed_ms=_elapsed_ms(), attempts=attempts_log, has_cookies=bool(cookie_file))
         raise Exception(f"instagram_login_required: {last_error}")
     if any(k in err_text for k in [
         "available to everyone", "certain audiences", "age-restricted",
         "confirm your age"
     ]):
+        _record_diag(False, path="failed", error="age_restricted", elapsed_ms=_elapsed_ms(), attempts=attempts_log, has_cookies=bool(cookie_file))
         raise Exception("instagram_age_restricted")
+    _record_diag(False, path="failed", error=safe_err or "video_unavailable", elapsed_ms=_elapsed_ms(), attempts=attempts_log, has_cookies=bool(cookie_file))
     raise Exception(f"instagram_video_unavailable: {last_error}")
 
 

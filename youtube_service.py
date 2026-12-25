@@ -226,7 +226,7 @@ async def download_youtube(
     ]
     cookie_profiles = [
         ("default", None),
-        ("tv_web", {'youtube': {'player_client': ['mweb', 'web_safari', 'tv_simply']}}),
+        ("mweb_safari", {'youtube': {'player_client': ['mweb', 'web_safari', 'web']}}),
     ]
     attempts_log: List[str] = []
     attempted = set()
@@ -525,9 +525,18 @@ async def download_youtube(
         cookie_strategies.append(("direct", ""))
 
     # Если анонимный WARP + direct не прошли (и ролик не удалён/приватный) —
-    # пробуем fallback с YouTube cookies (YTDLP_COOKIES / YOUTUBE_COOKIES) и клиентами yt-dlp.
+    # подготавливаем PO Token provider (CLI, 0 МБ в простое) и пробуем с YouTube cookies.
+    pot_ready = False
     if has_yt_cookies and not size_error and not is_unavailable_permanently:
-        logger.info(f"[YouTube] Анонимные попытки не прошли, пробую с cookies для {clean_url}...")
+        if is_real_downloader:
+            try:
+                import pot_provider as _pot_mod
+                pot_ready = await _pot_mod.pot.ensure_ready()
+            except Exception as pot_err:
+                logger.warning(f"[YouTube] POT provider init skipped: {pot_err}")
+        logger.info(
+            f"[YouTube] Анонимные попытки не прошли, пробую с cookies (pot={pot_ready}) для {clean_url}..."
+        )
         for strategy_name, strategy_proxy in cookie_strategies:
             if is_unavailable_permanently:
                 break
@@ -575,6 +584,7 @@ async def download_youtube(
                         strategy=strategy_name,
                         client=client_name,
                         cookies=True,
+                        pot_ready=pot_ready,
                         height=height,
                         attempts=attempts_log,
                     )
@@ -665,6 +675,7 @@ async def download_youtube(
         error_detail=safe_detail,
         attempts=attempts_log,
         has_cookies=has_yt_cookies,
+        pot_ready=pot_ready,
         cookies_diag=cookies_diag,
         warp_ip_mode=_current_warp_ip_mode(),
     )

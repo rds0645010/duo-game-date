@@ -11,6 +11,7 @@ from typing import Optional, Dict, Any, List
 
 import warp_proxy
 import http_pool
+import pot_provider
 import tiktok_service
 import youtube_service
 import instagram_service
@@ -403,7 +404,7 @@ async def download_file_from_url(
         url,
         headers=headers,
         proxy=proxy,
-        timeout=aiohttp.ClientTimeout(total=24, sock_connect=4, sock_read=9),
+        timeout=aiohttp.ClientTimeout(total=28, sock_connect=5, sock_read=10),
     ) as resp:
         if resp.status != 200:
             raise Exception(f"HTTP {resp.status} while downloading video")
@@ -917,6 +918,7 @@ def _download_ytdlp_sync(
             f"best[height<={height_limit}][ext=mp4]/"
             f"bestvideo[height<={height_limit}]+bestaudio/"
             f"best[height<={height_limit}]/"
+            f"bestvideo+bestaudio/"
             f"best"
         )
     else:
@@ -1007,11 +1009,24 @@ def _download_ytdlp_sync(
                 imp_err,
             )
 
+    merged_extractor_args = {}
     if extractor_args:
-        ydl_opts['extractor_args'] = extractor_args
+        for k, v in extractor_args.items():
+            merged_extractor_args[k] = dict(v) if isinstance(v, dict) else v
     elif plat == "youtube" and not has_cookies:
         # visionos не требует PO-token и не попадает под SABR-ограничения.
-        ydl_opts['extractor_args'] = {'youtube': {'player_client': ['visionos']}}
+        merged_extractor_args['youtube'] = {'player_client': ['visionos']}
+
+    if plat == "youtube" and pot_provider.pot.ready:
+        pot_args = pot_provider.pot.get_extractor_args()
+        for k, v in pot_args.items():
+            if isinstance(v, dict) and isinstance(merged_extractor_args.get(k), dict):
+                merged_extractor_args[k].update(v)
+            else:
+                merged_extractor_args[k] = dict(v) if isinstance(v, dict) else v
+
+    if merged_extractor_args:
+        ydl_opts['extractor_args'] = merged_extractor_args
 
     # JS runtime подключаем только если он реально установлен: для visionos
     # он не обязателен, а лишний запуск Deno/Node на 512 МБ не нужен.

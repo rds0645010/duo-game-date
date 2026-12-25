@@ -226,7 +226,7 @@ def _ip_mode_candidates() -> list[str]:
         return ["ipv4"]
     if mode in ("dual", "dual-stack", "ipv6", "v6", "6", "auto_dual"):
         return ["dual"]
-    return ["ipv4", "dual"]
+    return ["dual", "ipv4"]
 
 
 def _config_is_valid(path: str) -> bool:
@@ -334,8 +334,8 @@ class WarpProxy:
         self._port: int | None = None
         self._ready = False
         self._transport: str | None = None
-        self._ip_mode: str = _ip_mode_candidates()[0]
-        self._preferred_ip_mode: str | None = None
+        self._ip_mode: str = "dual"
+        self._preferred_ip_mode: str | None = "dual"
         self._force_reregister = False
         self._last_reregister_at = 0.0
         self._egress_ip: str | None = None
