@@ -14,6 +14,113 @@ YOUTUBE_REGEX = re.compile(
 )
 
 _LAST_DIAG: Dict[str, Any] = {}
+_LAST_WORKING_MODE: Optional[Dict[str, Any]] = None
+_STICKY_TTL_SEC = 1800.0
+
+
+def reset_sticky_strategy() -> None:
+    """Сбрасывает запомненный рабочий профиль YouTube (например, после обновления cookies)."""
+    global _LAST_WORKING_MODE
+    _LAST_WORKING_MODE = None
+
+
+def _remember_working_mode(strategy: str, client: str, cookies: bool, ex_args: Any) -> None:
+    global _LAST_WORKING_MODE
+    _LAST_WORKING_MODE = {
+        "strategy": strategy,
+        "client": client,
+        "cookies": bool(cookies),
+        "extractor_args": ex_args,
+        "ts": time.monotonic(),
+    }
+
+
+def _get_sticky_mode() -> Optional[Dict[str, Any]]:
+    global _LAST_WORKING_MODE
+    if not _LAST_WORKING_MODE:
+        return None
+    if (time.monotonic() - _LAST_WORKING_MODE.get("ts", 0)) > _STICKY_TTL_SEC:
+        _LAST_WORKING_MODE = None
+        return None
+    return dict(_LAST_WORKING_MODE)
+
+
+async def _try_cobalt_api(
+    clean_url: str,
+    output_prefix: str,
+    download_file_func=None,
+    is_valid_mp4_func=None,
+    progress_callback=None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Опциональный модульный fallback на собственный/настроенный Cobalt API (v10).
+    Активируется только при наличии COBALT_API_URL или YOUTUBE_COBALT_URL (0 МБ RAM в простое).
+    """
+    api_url = (os.getenv("YOUTUBE_COBALT_URL") or os.getenv("COBALT_API_URL") or "").strip()
+    if not api_url or not download_file_func:
+        return None
+    api_key = (os.getenv("YOUTUBE_COBALT_KEY") or os.getenv("COBALT_API_KEY") or "").strip()
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": "DUO-MediaBot/2.0",
+    }
+    if api_key:
+        headers["Authorization"] = f"Api-Key {api_key}"
+    dest = f"{output_prefix}.mp4"
+    try:
+        import aiohttp
+        import http_pool
+
+        session = await http_pool.get_http_session()
+        payload = {
+            "url": clean_url,
+            "videoQuality": "720",
+            "filenameStyle": "basic",
+        }
+        async with session.post(
+            api_url,
+            json=payload,
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=12, sock_connect=4, sock_read=10),
+        ) as resp:
+            if resp.status != 200:
+                logger.warning(f"[YouTube] Cobalt API HTTP {resp.status}")
+                return None
+            data = await resp.json()
+        status = (data.get("status") or "").lower()
+        dl_url = data.get("url")
+        if status not in ("tunnel", "redirect", "stream") or not dl_url:
+            logger.warning(f"[YouTube] Cobalt API unexpected status: {status or data.get('error')}")
+            return None
+        await download_file_func(dl_url, dest, progress_callback=progress_callback)
+        if not os.path.exists(dest):
+            return None
+        size = os.path.getsize(dest)
+        if size > 50 * 1024 * 1024:
+            os.remove(dest)
+            return None
+        if is_valid_mp4_func and not is_valid_mp4_func(dest, allow_audio=False):
+            os.remove(dest)
+            return None
+        logger.info(f"✅ [YouTube] Скачано через Cobalt API ({size / 1048576:.1f} МБ)")
+        return {
+            "file_path": dest,
+            "platform": "youtube",
+            "title": (data.get("filename") or "YouTube Video").rsplit(".", 1)[0],
+            "author": "YouTube",
+            "filesize": size,
+            "duration": 0,
+            "original_url": clean_url,
+        }
+    except Exception as e:
+        logger.warning(f"[YouTube] Cobalt API fallback error: {sanitize_yt_error(e, 120)}")
+        if os.path.exists(dest):
+            try:
+                os.remove(dest)
+            except OSError:
+                pass
+    return None
 
 
 def sanitize_yt_error(err: Any, max_len: int = 160) -> str:
@@ -153,6 +260,8 @@ async def download_youtube(
             logger.warning(f"[YouTube] WARP refresh error: {re_err}")
         return None
 
+    is_real_downloader = getattr(ytdlp_sync_func, "__module__", "") == "downloader"
+
     async def _attempt_download(
         height: int,
         strategy_name: str,
@@ -162,18 +271,23 @@ async def download_youtube(
         extractor_args=None,
         audio_only: bool = False,
     ):
+        call_kwargs: Dict[str, Any] = {
+            "extractor_args": extractor_args,
+            "platform": "youtube",
+            "use_cookies": use_cookies,
+            "proxy_url": strategy_proxy,
+            "progress_callback": progress_callback,
+            "event_loop": loop,
+            "audio_only": audio_only,
+        }
+        if is_real_downloader:
+            call_kwargs["socket_timeout"] = 12
         res = await asyncio.to_thread(
             ytdlp_sync_func,
             clean_url,
             output_prefix,
             height,
-            extractor_args=extractor_args,
-            platform="youtube",
-            use_cookies=use_cookies,
-            proxy_url=strategy_proxy,
-            progress_callback=progress_callback,
-            event_loop=loop,
-            audio_only=audio_only,
+            **call_kwargs,
         )
         if not res or not res.get("file_path"):
             return None, Exception("empty download result"), False
@@ -221,6 +335,66 @@ async def download_youtube(
                 "video unavailable", "account has been terminated",
             )
         )
+
+    # 0. Sticky-режим: если в последние 30 минут конкретная связка (например warp+cookies)
+    # уже успешно качала YouTube, пробуем её первой, чтобы не тратить 15-25 сек на повторный перебор.
+    if is_real_downloader:
+        sticky = _get_sticky_mode()
+        if sticky:
+            st_strat = sticky.get("strategy", "")
+            st_cookies = bool(sticky.get("cookies"))
+            st_proxy = None
+            for sn, sp in strategies:
+                if sn == st_strat:
+                    st_proxy = sp
+                    break
+            if st_proxy is not None:
+                can_run = True
+                if st_cookies:
+                    try:
+                        import downloader as _dl_chk
+                        can_run = bool(_dl_chk.setup_cookies_file("youtube"))
+                    except Exception:
+                        can_run = False
+                if can_run:
+                    for height in heights:
+                        try:
+                            res, err_obj, too_big = await _attempt_download(
+                                height,
+                                st_strat,
+                                st_proxy,
+                                use_cookies=st_cookies,
+                                extractor_args=sticky.get("extractor_args"),
+                                audio_only=False,
+                            )
+                            if too_big:
+                                size_error = True
+                                continue
+                            if res:
+                                _record_diag(
+                                    True,
+                                    strategy=st_strat,
+                                    client=sticky.get("client"),
+                                    cookies=st_cookies,
+                                    height=height,
+                                    sticky=True,
+                                    attempts=attempts_log,
+                                )
+                                return res
+                            break
+                        except Exception as st_err:
+                            if "file_too_large" in str(st_err).lower():
+                                size_error = True
+                                continue
+                            if _is_permanent_error(st_err):
+                                last_error = st_err
+                                is_unavailable_permanently = True
+                            else:
+                                attempts_log.append(
+                                    f"sticky/{st_strat}/{sticky.get('client')}: {sanitize_yt_error(st_err, 80)}"
+                                )
+                                reset_sticky_strategy()
+                            break
 
     for strategy_name, strategy_proxy in list(strategies):
         if strategy_name == "warp" and warp_dead:
@@ -276,6 +450,8 @@ async def download_youtube(
                                     )
                                     break
                                 if res:
+                                    if is_real_downloader:
+                                        _remember_working_mode("warp", client_name, False, ex_args)
                                     _record_diag(
                                         True,
                                         strategy="warp",
@@ -316,6 +492,8 @@ async def download_youtube(
                     last_error = err_obj
                     attempts_log.append(f"{strategy_name}/{client_name}: {sanitize_yt_error(err_obj, 90)}")
                     break
+                if is_real_downloader:
+                    _remember_working_mode(strategy_name, client_name, False, ex_args)
                 _record_diag(
                     True,
                     strategy=strategy_name,
@@ -390,6 +568,8 @@ async def download_youtube(
                             f"{strategy_name}/{client_name}(c): {sanitize_yt_error(err_obj, 90)}"
                         )
                         break
+                    if is_real_downloader:
+                        _remember_working_mode(strategy_name, client_name, True, ex_args)
                     _record_diag(
                         True,
                         strategy=strategy_name,
@@ -399,6 +579,31 @@ async def download_youtube(
                         attempts=attempts_log,
                     )
                     return res
+
+    # Опциональный внешний Cobalt API (если администратор указал COBALT_API_URL / YOUTUBE_COBALT_URL)
+    if not size_error and not is_unavailable_permanently and (
+        os.getenv("YOUTUBE_COBALT_URL") or os.getenv("COBALT_API_URL")
+    ):
+        try:
+            import downloader as _dl_cb
+            cb_res = await _try_cobalt_api(
+                clean_url,
+                output_prefix,
+                download_file_func=_dl_cb.download_file_from_url,
+                is_valid_mp4_func=_dl_cb.is_valid_mp4_file,
+                progress_callback=progress_callback,
+            )
+            if cb_res:
+                _record_diag(
+                    True,
+                    strategy="cobalt",
+                    client="api",
+                    cookies=False,
+                    attempts=attempts_log,
+                )
+                return cb_res
+        except Exception as cb_err:
+            attempts_log.append(f"cobalt: {sanitize_yt_error(cb_err, 80)}")
 
     # Если видео даже в 360p превышает 50 МБ (длинный ролик на 1-2 часа) —
     # пробуем скачать чистую аудиодорожку (M4A/MP3), чтобы пользователь получил контент
@@ -434,17 +639,33 @@ async def download_youtube(
                     logger.warning(f"[YouTube] Audio download failed ({strategy_name}/{client_name}, cookies={use_c}): {a_err}")
 
     safe_detail = sanitize_yt_error(last_error, 160)
+    cookies_diag = None
+    try:
+        import downloader as _dl_diag
+        if hasattr(_dl_diag, "get_cookies_diagnostics"):
+            cookies_diag = _dl_diag.get_cookies_diagnostics("youtube")
+    except Exception:
+        pass
     error_kind = (
         "permanent"
         if is_unavailable_permanently
         else ("file_too_large" if size_error and last_error is None else "bot_or_blocked")
     )
+    if has_yt_cookies and error_kind == "bot_or_blocked" and any(
+        k in safe_detail.lower() for k in ("not a bot", "sign in", "login")
+    ):
+        logger.warning(
+            "[YouTube] Активные cookies всё равно получили bot-check (auth=%s, count=%s) — обнови через /yt_cookies",
+            (cookies_diag or {}).get("auth_cookies_present"),
+            (cookies_diag or {}).get("cookie_count"),
+        )
     _record_diag(
         False,
         error_kind=error_kind,
         error_detail=safe_detail,
         attempts=attempts_log,
         has_cookies=has_yt_cookies,
+        cookies_diag=cookies_diag,
         warp_ip_mode=_current_warp_ip_mode(),
     )
     if is_unavailable_permanently and last_error:

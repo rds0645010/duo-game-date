@@ -217,29 +217,39 @@ async def handle_yt_cookies_command(message: types.Message):
         a.set_bot_setting("youtube_cookies", cookie_val)
         os.environ["YOUTUBE_COOKIES"] = cookie_val
         try:
-            from downloader import setup_cookies_file
+            import youtube_service as _yt_svc
+            _yt_svc.reset_sticky_strategy()
+        except Exception:
+            pass
+        try:
+            from downloader import setup_cookies_file, get_cookies_diagnostics
             cf = setup_cookies_file("youtube")
+            diag = get_cookies_diagnostics("youtube")
         except Exception:
             cf = None
+            diag = {}
         if not cf:
             await message.answer(
                 "⚠️ <b>Строка сохранена, но домены youtube.com/google.com не найдены.</b>\n"
-                "Лучше экспортируй файл <code>cookies.txt</code> (Netscape) через расширение "
-                "<i>Get cookies.txt LOCALLY</i> и отправь его документом с подписью <code>/yt_cookies</code>.",
+                "Отправь файл <code>cookies.txt</code> (Netscape) документом с подписью <code>/yt_cookies</code> "
+                "или вставь скопированную таблицу Cookies из Chrome DevTools.",
                 parse_mode="HTML",
             )
             return
+        auth_mark = "✅ есть auth-куки" if diag.get("auth_cookies_present") else "⚠️ нет auth-кук (только гостевые)"
+        exp_str = f"\n📅 Ближайший срок: <code>{diag['earliest_expiry']}</code>" if diag.get("earliest_expiry") else ""
         await message.answer(
             "🍪 <b>Cookies YouTube успешно сохранены и активированы!</b>\n\n"
-            f"✅ Файл сессии: <code>{html.escape(str(cf))}</code>\n"
+            f"✅ Строк: <b>{diag.get('cookie_count', 0)}</b> ({auth_mark}){exp_str}\n"
             "✨ Сохранено в базе (переживёт перезапуск Render).\n\n"
             "<i>Чтобы удалить:</i> <code>/del_yt_cookies</code>",
             parse_mode="HTML",
         )
         return
 
-    from downloader import setup_cookies_file
+    from downloader import setup_cookies_file, get_cookies_diagnostics
     active_file = setup_cookies_file("youtube")
+    diag = get_cookies_diagnostics("youtube")
     db_val = a.get_bot_setting("youtube_cookies", "")
     has_env = bool(os.environ.get("YOUTUBE_COOKIES") or os.environ.get("YTDLP_COOKIES"))
     if active_file or db_val or has_env:
@@ -248,12 +258,20 @@ async def handle_yt_cookies_command(message: types.Message):
             if db_val
             else ("Переменные окружения" if has_env else "Файл на диске")
         )
+        auth_line = (
+            f"🔑 Auth-куки: <b>{'✅ есть' if diag.get('auth_cookies_present') else '⚠️ отсутствуют'}</b> "
+            f"(всего строк: <b>{diag.get('cookie_count', 0)}</b>)"
+        )
+        if diag.get("expired_auth_count"):
+            auth_line += f" • ⛔ просрочено: {diag['expired_auth_count']}"
+        exp_line = f"\n📅 Срок действия до: <code>{diag['earliest_expiry']}</code>" if diag.get("earliest_expiry") else ""
         await message.answer(
             f"🍪 <b>Статус Cookies YouTube:</b>\n"
             f"✅ <b>{'Активны' if active_file else 'Заданы, но не распознаны (нет доменов youtube/google)'}</b>\n"
             f"Источник: {src}\n"
-            f"📁 Файл: <code>{html.escape(str(active_file or '—'))}</code>\n\n"
-            f"💡 <b>Как обновить:</b> скинь свежий файл <code>cookies.txt</code> сюда в чат с подписью <code>/yt_cookies</code>.\n"
+            f"{auth_line}{exp_line}\n\n"
+            f"💡 <b>Как обновить:</b> скинь свежий файл <code>cookies.txt</code> с подписью <code>/yt_cookies</code> "
+            f"(поддерживаются Netscape и таблица из Chrome DevTools).\n"
             f"❌ <i>Удалить:</i> <code>/del_yt_cookies</code>",
             parse_mode="HTML",
         )
@@ -273,6 +291,11 @@ def _clear_youtube_cookies(a) -> None:
     a.set_bot_setting("youtube_cookies", "")
     os.environ.pop("YOUTUBE_COOKIES", None)
     os.environ.pop("YTDLP_COOKIES", None)
+    try:
+        import youtube_service as _yt_svc
+        _yt_svc.reset_sticky_strategy()
+    except Exception:
+        pass
     base_dir = os.path.dirname(os.path.dirname(__file__))
     p = os.path.join(base_dir, "youtube_cookies.txt")
     try:
@@ -366,14 +389,25 @@ async def handle_cookies_document(message: types.Message):
                 or ((".youtube.com" in low_c or ".google.com" in low_c) and "instagram.com" not in low_c)
             )
             if is_yt:
+                from downloader import _normalize_raw_cookies, setup_cookies_file, get_cookies_diagnostics
+                norm_content = _normalize_raw_cookies(content) or content
                 dest = os.path.join(base_dir, "youtube_cookies.txt")
                 with open(dest, "w", encoding="utf-8") as f:
-                    f.write(content)
-                a.set_bot_setting("youtube_cookies", content)
-                os.environ["YOUTUBE_COOKIES"] = content
+                    f.write(norm_content)
+                a.set_bot_setting("youtube_cookies", norm_content)
+                os.environ["YOUTUBE_COOKIES"] = norm_content
+                try:
+                    import youtube_service as _yt_svc
+                    _yt_svc.reset_sticky_strategy()
+                except Exception:
+                    pass
+                setup_cookies_file("youtube")
+                diag = get_cookies_diagnostics("youtube")
+                auth_mark = "✅ есть auth-куки" if diag.get("auth_cookies_present") else "⚠️ нет auth-кук"
                 await message.answer(
                     "🍪 <b>Файл cookies YouTube загружен и активирован!</b>\n\n"
-                    f"✅ Сохранено в БД и <code>youtube_cookies.txt</code> ({round(len(content)/1024, 1)} КБ).\n"
+                    f"✅ Сохранено в БД и <code>youtube_cookies.txt</code> ({round(len(norm_content)/1024, 1)} КБ).\n"
+                    f"🔑 Строк: <b>{diag.get('cookie_count', 0)}</b> ({auth_mark}).\n"
                     "✨ YouTube Shorts теперь будет использовать эту сессию при блокировках WARP.",
                     parse_mode="HTML",
                 )

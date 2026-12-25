@@ -78,7 +78,7 @@ async def _parse_ssstik(url: str, proxy: Optional[str] = None) -> Optional[Dict[
                     data=post_data,
                     headers=headers,
                     proxy=proxy,
-                    timeout=aiohttp.ClientTimeout(total=6.0)
+                    timeout=aiohttp.ClientTimeout(total=3.5, sock_connect=2.0)
                 ) as resp:
                     if resp.status == 200:
                         resp_text = await resp.text()
@@ -92,7 +92,7 @@ async def _parse_ssstik(url: str, proxy: Optional[str] = None) -> Optional[Dict[
                         "https://ssstik.io/en",
                         headers={"User-Agent": headers["User-Agent"]},
                         proxy=proxy,
-                        timeout=aiohttp.ClientTimeout(total=4.0)
+                        timeout=aiohttp.ClientTimeout(total=2.5, sock_connect=1.8)
                     ) as r_init:
                         if r_init.status == 200:
                             html_init = await r_init.text()
@@ -104,7 +104,7 @@ async def _parse_ssstik(url: str, proxy: Optional[str] = None) -> Optional[Dict[
                                     data=post_data,
                                     headers=headers,
                                     proxy=proxy,
-                                    timeout=aiohttp.ClientTimeout(total=6.0)
+                                    timeout=aiohttp.ClientTimeout(total=3.5, sock_connect=2.0)
                                 ) as r2:
                                     if r2.status == 200:
                                         resp_text = await r2.text()
@@ -185,7 +185,7 @@ async def _parse_tikmate(url: str, proxy: Optional[str] = None) -> Optional[Dict
             data={"url": url},
             headers={"User-Agent": DEFAULT_HEADERS["User-Agent"]},
             proxy=proxy,
-            timeout=aiohttp.ClientTimeout(total=4)
+            timeout=aiohttp.ClientTimeout(total=3.0, sock_connect=2.0)
         ) as resp:
             if resp.status == 200:
                 data = await resp.json()
@@ -232,7 +232,7 @@ async def _resolve_tiktok_shortlink(url: str, proxy: Optional[str] = None) -> st
                     allow_redirects=True,
                     headers=headers,
                     proxy=p,
-                    timeout=aiohttp.ClientTimeout(total=4.0)
+                    timeout=aiohttp.ClientTimeout(total=2.2, sock_connect=1.6)
                 ) as resp:
                     target = str(resp.url)
                     # ВАЖНО: Развернутый URL валиден только если он указывает на конкретный пост (@user/video/... или @user/photo/...)
@@ -246,6 +246,49 @@ async def _resolve_tiktok_shortlink(url: str, proxy: Optional[str] = None) -> st
     except Exception as e:
         logger.debug(f"Shortlink resolve error: {e}")
     return url
+
+
+async def _race_tiktok_fallbacks(
+    target_url: str,
+    proxy: Optional[str] = None,
+    is_photo_post: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """
+    Параллельно запускает резервные парсеры (SSSTik + Tikmate) и возвращает первый валидный результат,
+    сразу отменяя более медленный запрос. Для фото-постов запускает только SSSTik.
+    """
+    if is_photo_post:
+        try:
+            res = await _parse_ssstik(target_url, proxy=proxy)
+            if res and (res.get("photo_urls") or res.get("video_url")):
+                return res
+        except Exception as e:
+            logger.debug(f"SSSTik photo fallback error: {e}")
+        return None
+
+    t_ss = asyncio.create_task(_parse_ssstik(target_url, proxy=proxy))
+    t_tm = asyncio.create_task(_parse_tikmate(target_url, proxy=proxy))
+    pending = {t_ss, t_tm}
+    winner = None
+    try:
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                try:
+                    res = task.result()
+                except Exception:
+                    res = None
+                if res and (res.get("video_url") or res.get("photo_urls") or res.get("is_video")):
+                    winner = res
+                    break
+            if winner is not None:
+                break
+    finally:
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+    return winner
 
 
 async def parse_tiktok(url: str, proxy: Optional[str] = None, warp_proxy_module = None) -> Optional[Dict[str, Any]]:
@@ -284,7 +327,7 @@ async def parse_tiktok(url: str, proxy: Optional[str] = None, warp_proxy_module 
                         data={"url": u_candidate, "hd": "1"},
                         headers=DEFAULT_HEADERS,
                         proxy=strat_proxy,
-                        timeout=aiohttp.ClientTimeout(total=2.5)
+                        timeout=aiohttp.ClientTimeout(total=2.0, sock_connect=1.5)
                     ) as resp:
                         if resp.status == 200:
                             data = await resp.json()
@@ -340,42 +383,21 @@ async def parse_tiktok(url: str, proxy: Optional[str] = None, warp_proxy_module 
                     logger.debug(f"TikTok endpoint {endpoint} ({strat_name}) error: {e}")
                     continue
 
-        # 2. Резервный парсер SSSTik (работает и для фото-каруселей, и для видео)
+        # 2. Резервные парсеры SSSTik + Tikmate параллельно (первый ответ побеждает)
         try:
-            ss_fast = await _parse_ssstik(target_url, proxy=strat_proxy)
-            if ss_fast:
-                if is_photo_post and ss_fast.get("photo_urls"):
-                    logger.info(f"✅ [TikTok] Фотопост успешно распарсен через SSSTik ({strat_name})")
-                    return ss_fast
-                elif not is_photo_post and (ss_fast.get("video_url") or ss_fast.get("is_video")):
-                    logger.info(f"✅ [TikTok] Видео успешно получено через SSSTik ({strat_name})")
-                    return ss_fast
-                elif ss_fast.get("photo_urls") or ss_fast.get("video_url"):
-                    return ss_fast
+            raced = await _race_tiktok_fallbacks(target_url, proxy=strat_proxy, is_photo_post=is_photo_post)
+            if raced:
+                logger.info(f"✅ [TikTok] Получено через параллельный fallback ({strat_name})")
+                return raced
         except Exception as e:
-            logger.debug(f"SSSTik ({strat_name}) parse error: {e}")
+            logger.debug(f"TikTok fallback race ({strat_name}) error: {e}")
 
-        # 3. Резервный парсер Tikmate (для видео)
+    # 3. Финальный фоллбэк по исходной короткой/полной ссылке (если отличалась от target_url)
+    if url != target_url:
         try:
-            tm_res = await _parse_tikmate(target_url, proxy=strat_proxy)
-            if tm_res:
-                logger.info(f"✅ [TikTok] Видео получено через Tikmate ({strat_name})")
-                return tm_res
-        except Exception as e:
-            logger.debug(f"Tikmate ({strat_name}) error: {e}")
-
-    # 4. Финальный фоллбэк на SSSTik и Tikmate
-    for candidate_u in (target_url, url):
-        try:
-            ss_res = await _parse_ssstik(candidate_u)
-            if ss_res:
-                return ss_res
-        except Exception:
-            pass
-        try:
-            tm_res = await _parse_tikmate(candidate_u)
-            if tm_res:
-                return tm_res
+            raced_raw = await _race_tiktok_fallbacks(url, proxy=None, is_photo_post=is_photo_post)
+            if raced_raw:
+                return raced_raw
         except Exception:
             pass
 
@@ -411,7 +433,12 @@ async def download_file_stream(
     for cur_proxy in attempts:
         try:
             session = await http_pool.get_http_session()
-            async with session.get(url, headers=headers, proxy=cur_proxy, timeout=aiohttp.ClientTimeout(total=30)) as resp:
+            async with session.get(
+                url,
+                headers=headers,
+                proxy=cur_proxy,
+                timeout=aiohttp.ClientTimeout(total=18, sock_connect=4, sock_read=8),
+            ) as resp:
                 if resp.status != 200:
                     raise Exception(f"HTTP {resp.status} while downloading TikTok stream")
 

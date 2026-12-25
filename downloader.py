@@ -403,7 +403,7 @@ async def download_file_from_url(
         url,
         headers=headers,
         proxy=proxy,
-        timeout=aiohttp.ClientTimeout(total=35, sock_connect=5, sock_read=12),
+        timeout=aiohttp.ClientTimeout(total=24, sock_connect=4, sock_read=9),
     ) as resp:
         if resp.status != 200:
             raise Exception(f"HTTP {resp.status} while downloading video")
@@ -421,7 +421,7 @@ async def download_file_from_url(
         downloaded = 0
         t0 = time.time()
         with open(output_path, "wb") as f:
-            async for chunk in resp.content.iter_chunked(256 * 1024):
+            async for chunk in resp.content.iter_chunked(512 * 1024):
                 downloaded += len(chunk)
                 if downloaded > max_size_bytes:
                     raise Exception("file_too_large")
@@ -531,8 +531,78 @@ def _cleanup_stale_downloads(max_age_seconds: int = 2 * 60 * 60):
         pass
 
 
+def _convert_devtools_tsv_to_netscape(raw: str) -> Optional[str]:
+    """
+    Конвертирует скопированную таблицу Chrome/Edge DevTools (Application -> Cookies)
+    в стандартный формат Netscape cookies.txt для yt-dlp.
+    """
+    if not raw or "\t" not in raw or "# Netscape" in raw:
+        return None
+    from datetime import datetime
+
+    converted: List[str] = []
+    seen_domains: List[str] = []
+    for line in raw.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        parts = line.split("\t")
+        # Пропускаем заголовок таблицы DevTools
+        if parts[0].strip().lower() == "name" and len(parts) >= 3 and parts[2].strip().lower() == "domain":
+            continue
+        # Стандартная строка Netscape: parts[2] начинается с '/'
+        if (
+            len(parts) >= 7
+            and "." in parts[0]
+            and parts[1].strip().upper() in ("TRUE", "FALSE")
+            and parts[2].strip().startswith("/")
+            and parts[3].strip().upper() in ("TRUE", "FALSE")
+        ):
+            return None
+
+        if len(parts) >= 4 and "." in parts[2] and not parts[2].strip().startswith("/") and parts[3].strip().startswith("/"):
+            name = parts[0].strip()
+            value = parts[1].strip()
+            domain = parts[2].strip()
+            path = parts[3].strip() or "/"
+            exp_raw = parts[4].strip() if len(parts) > 4 else ""
+            sec_raw = parts[7].strip().lower() if len(parts) > 7 else ""
+            if not name or not value:
+                continue
+            exp_ts = "0"
+            if exp_raw and exp_raw.lower() != "session":
+                if exp_raw.isdigit():
+                    exp_ts = exp_raw
+                else:
+                    try:
+                        dt = datetime.fromisoformat(exp_raw.replace("Z", "+00:00"))
+                        exp_ts = str(max(0, int(dt.timestamp())))
+                    except Exception:
+                        exp_ts = "0"
+            incl_sub = "TRUE" if domain.startswith(".") else "FALSE"
+            is_secure = (
+                "TRUE"
+                if (sec_raw in ("✓", "true", "1", "yes") or name.startswith(("__Secure-", "__Host-")))
+                else "FALSE"
+            )
+            converted.append(f"{domain}\t{incl_sub}\t{path}\t{is_secure}\t{exp_ts}\t{name}\t{value}")
+            seen_domains.append(domain)
+        elif len(parts) == 2 and converted:
+            # Обрезанная последняя строка DevTools (например: YSC\t<val>)
+            name = parts[0].strip()
+            value = parts[1].strip()
+            if name and value and " " not in name:
+                fallback_dom = ".youtube.com" if any("youtube.com" in d for d in seen_domains) else seen_domains[-1]
+                incl_sub = "TRUE" if fallback_dom.startswith(".") else "FALSE"
+                is_secure = "TRUE" if name.startswith(("__Secure-", "__Host-")) else "FALSE"
+                converted.append(f"{fallback_dom}\t{incl_sub}\t/\t{is_secure}\t0\t{name}\t{value}")
+
+    if not converted:
+        return None
+    return "# Netscape HTTP Cookie File\n# Auto-converted from DevTools TSV\n" + "\n".join(converted) + "\n"
+
+
 def _normalize_raw_cookies(raw: str) -> str:
-    """Нормализует cookies из env/БД: снимает кавычки, разворачивает \\n/\\t и base64."""
+    """Нормализует cookies из env/БД: снимает кавычки, разворачивает \\n/\\t, base64 и DevTools TSV."""
     s = str(raw or "").strip()
     if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
         s = s[1:-1].strip()
@@ -550,7 +620,92 @@ def _normalize_raw_cookies(raw: str) -> str:
             pass
     if "\n" not in s and ("\\n" in s or "\\t" in s):
         s = s.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\t", "\t").strip()
+    if "# Netscape" not in s and "\t" in s:
+        converted = _convert_devtools_tsv_to_netscape(s)
+        if converted:
+            s = converted.strip()
     return s
+
+
+def get_cookies_diagnostics(platform: str = "youtube") -> Dict[str, Any]:
+    """
+    Возвращает санитизированную диагностику cookies без секретов и значений:
+    активность, источник (db/env/file/none), кол-во строк, наличие auth-кук и срок годности.
+    """
+    source = "none"
+    try:
+        import db as _db_mod
+        key = f"{platform}_cookies" if platform else "instagram_cookies"
+        if str(_db_mod.get_bot_setting(key, "") or "").strip():
+            source = "db"
+    except Exception:
+        pass
+    if source == "none":
+        if platform == "youtube" and (os.environ.get("YOUTUBE_COOKIES", "").strip() or os.environ.get("YTDLP_COOKIES", "").strip()):
+            source = "env"
+        elif platform == "instagram" and (os.environ.get("INSTAGRAM_COOKIES", "").strip() or os.environ.get("INSTAGRAM_SESSIONID", "").strip()):
+            source = "env"
+
+    active_path = setup_cookies_file(platform)
+    if active_path and source == "none":
+        source = "file"
+
+    if not active_path or not os.path.exists(active_path):
+        return {
+            "active": False,
+            "source": source,
+            "cookie_count": 0,
+            "auth_cookies_present": False,
+            "auth_cookie_count": 0,
+            "expired_auth_count": 0,
+            "earliest_expiry": None,
+        }
+
+    auth_names = (
+        {"__Secure-1PSID", "__Secure-3PSID", "SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID", "LOGIN_INFO", "SID"}
+        if platform == "youtube"
+        else {"sessionid"}
+    )
+    now_ts = int(time.time())
+    cookie_count = 0
+    auth_found = set()
+    expired_auth = 0
+    auth_expiries: List[int] = []
+    all_expiries: List[int] = []
+    try:
+        with open(active_path, "r", encoding="utf-8", errors="ignore") as f:
+            for ln in f:
+                s = ln.strip()
+                if not s or s.startswith("#"):
+                    continue
+                parts = s.split("\t")
+                if len(parts) < 7:
+                    continue
+                cookie_count += 1
+                exp = int(parts[4]) if parts[4].isdigit() else 0
+                name = parts[5].strip()
+                if exp > 0:
+                    all_expiries.append(exp)
+                if name in auth_names:
+                    auth_found.add(name)
+                    if exp > 0:
+                        auth_expiries.append(exp)
+                        if exp < now_ts:
+                            expired_auth += 1
+    except Exception:
+        pass
+
+    exp_pool = auth_expiries or all_expiries
+    earliest_exp = min(exp_pool) if exp_pool else None
+    return {
+        "active": bool(cookie_count > 0),
+        "source": source,
+        "cookie_count": cookie_count,
+        "auth_cookies_present": bool(auth_found),
+        "auth_cookie_count": len(auth_found),
+        "expired_auth_count": expired_auth,
+        "earliest_expiry": time.strftime("%Y-%m-%d", time.gmtime(earliest_exp)) if earliest_exp else None,
+    }
 
 
 def _cookies_match_platform(content: str, platform: Optional[str]) -> bool:

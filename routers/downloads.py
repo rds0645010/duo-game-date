@@ -12,6 +12,7 @@ import uuid
 import asyncio
 import logging
 
+import db
 import telemetry
 from aiogram import Router, F, types
 from aiogram.enums import ChatAction
@@ -37,6 +38,87 @@ _user_recent_links = {}
 _user_last_msg_ts = {}
 _user_last_download_ts = {}
 _user_last_welcome_ts = {}
+_SAVED_USERS_TS = {}
+_SAVED_USERS_TTL = 600.0
+_SAVED_USERS_MAX = 500
+
+
+def _save_user_nonblocking(a, user_id: int, username, first_name) -> None:
+    """Кэширует факт сохранения пользователя в RAM и не блокирует event loop на Neon Postgres."""
+    now = time.monotonic()
+    last = _SAVED_USERS_TS.get(user_id)
+    if last is not None and (now - last) < _SAVED_USERS_TTL:
+        return
+    _SAVED_USERS_TS[user_id] = now
+    if len(_SAVED_USERS_TS) > _SAVED_USERS_MAX:
+        cutoff = now - _SAVED_USERS_TTL
+        for k in [uid for uid, ts in _SAVED_USERS_TS.items() if ts < cutoff]:
+            _SAVED_USERS_TS.pop(k, None)
+        if len(_SAVED_USERS_TS) > _SAVED_USERS_MAX:
+            for k, _ in sorted(_SAVED_USERS_TS.items(), key=lambda kv: kv[1])[:100]:
+                _SAVED_USERS_TS.pop(k, None)
+    if db.is_postgres(a.DB_PATH):
+        a.track_background_task(
+            db.run_db(a.save_user, user_id=user_id, username=username, first_name=first_name)
+        )
+    else:
+        a.save_user(user_id=user_id, username=username, first_name=first_name)
+
+
+async def _get_cached_media_fast(a, url: str, timeout: float = 0.55):
+    """Быстрый поиск кэша: сначала RAM (0 мс), при промахе на Postgres — мягкий таймаут."""
+    mem = db.get_cached_media_mem(url, db_path=a.DB_PATH)
+    if mem:
+        return mem
+    if db.is_postgres(a.DB_PATH):
+        try:
+            return await asyncio.wait_for(db.run_db(a.get_cached_media, url), timeout=timeout)
+        except Exception:
+            return None
+    return a.get_cached_media(url)
+
+
+def _persist_pm_media_cache(
+    a,
+    clean_url: str,
+    file_id: str,
+    media_type: str,
+    title: str,
+    platform: str,
+    author: str,
+    user_id: int,
+    *,
+    music=None,
+    music_info=None,
+    record_history: bool = True,
+) -> None:
+    """Мгновенно кладёт file_id в RAM-кэш, а запись в Neon Postgres уводит в фон."""
+    db._set_cached_media_mem(
+        clean_url,
+        {
+            "file_id": file_id,
+            "media_type": media_type,
+            "title": title,
+            "platform": platform,
+            "author": author,
+            "music": music,
+            "music_info": music_info,
+        },
+        db_path=a.DB_PATH,
+    )
+
+    def _write():
+        a.save_cached_media(
+            clean_url, file_id, media_type, title, platform, author,
+            music=music, music_info=music_info,
+        )
+        if record_history:
+            a.record_user_download(user_id, clean_url, file_id, media_type, title, platform)
+
+    if db.is_postgres(a.DB_PATH):
+        a.track_background_task(db.run_db(_write))
+    else:
+        _write()
 
 CHATTER_WORDS = {
     "привет", "хай", "ку", "hello", "hi", "спасибо", "спс", "спс)", "ок", "круто",
@@ -144,7 +226,7 @@ async def process_video_download(message: types.Message, url: str):
         return
 
     user_id = message.from_user.id
-    cached = a.get_cached_media(clean_url)
+    cached = await _get_cached_media_fast(a, clean_url)
     if a.drop_poisoned_media_cache(clean_url, cached):
         cached = None
     if cached and ("/photo/" in clean_url or "/p/" in clean_url):
@@ -154,7 +236,12 @@ async def process_video_download(message: types.Message, url: str):
         plat_esc = html.escape(cached.get("platform", "Медиа").capitalize())
         f_id = cached["file_id"]
         m_type = cached.get("media_type", "video")
-        a.record_user_download(user_id, clean_url, f_id, m_type, cached.get("title", ""), cached.get("platform", ""))
+        if db.is_postgres(a.DB_PATH):
+            a.track_background_task(
+                db.run_db(a.record_user_download, user_id, clean_url, f_id, m_type, cached.get("title", ""), cached.get("platform", ""))
+            )
+        else:
+            a.record_user_download(user_id, clean_url, f_id, m_type, cached.get("title", ""), cached.get("platform", ""))
 
         if m_type == "photo":
             p_lines = []
@@ -235,7 +322,9 @@ async def process_video_download(message: types.Message, url: str):
     dl_marked = False
 
     try:
+        waited_in_queue = False
         if sem.locked() and (is_heavy or not is_vip):
+            waited_in_queue = True
             async with lock:
                 pos = int(getattr(a, counter_attr, 0)) + 1
                 setattr(a, counter_attr, pos)
@@ -244,20 +333,19 @@ async def process_video_download(message: types.Message, url: str):
                 f"Твоя позиция: {pos}. Ожидаем завершения предыдущих загрузок 🚀",
                 parse_mode="HTML",
             )
-        else:
-            status_msg = await message.answer(
-                f"{p_icon} <b>Загружаю {p_label}...</b>\n"
-                f"<code>[██░░░░░░░░░░] 15%</code>\n"
-                f"🔍 Получаю данные публикации...",
-                parse_mode="HTML",
-            )
 
         if is_vip and not is_heavy:
             queue_acquired = True
-            await a.safe_edit_status(
-                status_msg,
-                f"👑 <b>VIP приоритет активен!</b>\n<code>[███░░░░░░░░░] 25%</code>\nЗагружаю {p_label} вне очереди...",
-            )
+            if waited_in_queue and status_msg:
+                await a.safe_edit_status(
+                    status_msg,
+                    f"👑 <b>VIP приоритет активен!</b>\n<code>[███░░░░░░░░░] 25%</code>\nЗагружаю {p_label} вне очереди...",
+                )
+            else:
+                status_msg = await message.answer(
+                    f"👑 <b>VIP приоритет активен!</b>\n<code>[███░░░░░░░░░] 25%</code>\nЗагружаю {p_label} вне очереди...",
+                    parse_mode="HTML",
+                )
         else:
             await sem.acquire()
             queue_acquired = True
@@ -266,10 +354,16 @@ async def process_video_download(message: types.Message, url: str):
                 cur_cnt = int(getattr(a, counter_attr, 0))
                 if cur_cnt > 0:
                     setattr(a, counter_attr, cur_cnt - 1)
-            await a.safe_edit_status(
-                status_msg,
-                f"{p_icon} <b>Загружаю {p_label}...</b>\n<code>[███░░░░░░░░░] 25%</code>\nПодключаюсь и начинаю скачивание...",
-            )
+            if waited_in_queue and status_msg:
+                await a.safe_edit_status(
+                    status_msg,
+                    f"{p_icon} <b>Загружаю {p_label}...</b>\n<code>[███░░░░░░░░░] 25%</code>\nПодключаюсь и начинаю скачивание...",
+                )
+            else:
+                status_msg = await message.answer(
+                    f"{p_icon} <b>Загружаю {p_label}...</b>\n<code>[███░░░░░░░░░] 25%</code>\nПодключаюсь и начинаю скачивание...",
+                    parse_mode="HTML",
+                )
 
         telemetry.mark_download_start(f"pm:{target_platform}")
         dl_marked = True
@@ -408,22 +502,26 @@ async def process_video_download(message: types.Message, url: str):
                 parse_mode="HTML",
             )
             if sent and sent.audio:
-                a.save_cached_media(
-                    clean_url,
-                    sent.audio.file_id,
-                    "audio",
-                    track_title,
-                    res.get("platform", "music"),
-                    performer,
-                    music=res.get("music"),
-                    music_info=res.get("music_info"),
-                )
                 a._safe_remove(file_path)
                 a._safe_remove(thumb_path)
             try:
                 await status_msg.delete()
             except Exception:
                 pass
+            if sent and sent.audio:
+                _persist_pm_media_cache(
+                    a,
+                    clean_url,
+                    sent.audio.file_id,
+                    "audio",
+                    track_title,
+                    res.get("platform", "music"),
+                    performer,
+                    user_id,
+                    music=res.get("music"),
+                    music_info=res.get("music_info"),
+                    record_history=False,
+                )
             telemetry.emit_event(
                 "download",
                 user_id=user_id,
@@ -470,17 +568,25 @@ async def process_video_download(message: types.Message, url: str):
                 parse_mode="HTML",
             )
             if sent and sent.photo:
-                f_id = sent.photo[-1].file_id
-                a.save_cached_media(
-                    clean_url, f_id, "photo", res.get("title", ""), res.get("platform", ""), res.get("author", ""),
-                    music=res.get("music"), music_info=res.get("music_info"),
-                )
-                a.record_user_download(user_id, clean_url, f_id, "photo", res.get("title", ""), res.get("platform", ""))
                 a._safe_remove(file_path)
             try:
                 await status_msg.delete()
             except Exception:
                 pass
+            if sent and sent.photo:
+                f_id = sent.photo[-1].file_id
+                _persist_pm_media_cache(
+                    a,
+                    clean_url,
+                    f_id,
+                    "photo",
+                    res.get("title", ""),
+                    res.get("platform", ""),
+                    res.get("author", ""),
+                    user_id,
+                    music=res.get("music"),
+                    music_info=res.get("music_info"),
+                )
             telemetry.emit_event(
                 "download",
                 user_id=user_id,
@@ -590,18 +696,26 @@ async def process_video_download(message: types.Message, url: str):
                 raise last_send_err
 
         if sent and sent.video and sent.video.file_id:
-            v_id = sent.video.file_id
-            a.save_cached_media(
-                clean_url, v_id, "video", res.get("title", ""), res.get("platform", ""), res.get("author", ""),
-                music=res.get("music"), music_info=res.get("music_info"),
-            )
-            a.record_user_download(user_id, clean_url, v_id, "video", res.get("title", ""), res.get("platform", ""))
             a._safe_remove(file_path)
 
         try:
             await status_msg.delete()
         except Exception:
             pass
+        if sent and sent.video and sent.video.file_id:
+            v_id = sent.video.file_id
+            _persist_pm_media_cache(
+                a,
+                clean_url,
+                v_id,
+                "video",
+                res.get("title", ""),
+                res.get("platform", ""),
+                res.get("author", ""),
+                user_id,
+                music=res.get("music"),
+                music_info=res.get("music_info"),
+            )
         telemetry.emit_event(
             "download",
             user_id=user_id,
@@ -665,7 +779,8 @@ async def handle_text_messages(message: types.Message):
     u_name = (message.from_user.username or message.from_user.first_name or "no_user") if message.from_user else "unknown"
     logging.info(f"📩 [ЛС от {user_id} (@{u_name})]: {raw_text[:120]}")
     if message.chat and message.chat.type == "private" and message.from_user:
-        a.save_user(
+        _save_user_nonblocking(
+            a,
             user_id=user_id,
             username=message.from_user.username,
             first_name=message.from_user.first_name,

@@ -302,7 +302,15 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
             inline_keyboard=[[InlineKeyboardButton(text=f"⏳ Загрузка {p_noun}...", callback_data=f"get_vid:{token}")]]
         )
 
-        cached = a.get_cached_media(url)
+        cached = db.get_cached_media_mem(url, db_path=a.DB_PATH)
+        if cached is None:
+            if db.is_postgres(a.DB_PATH):
+                try:
+                    cached = await asyncio.wait_for(db.run_db(a.get_cached_media, url), timeout=0.45)
+                except Exception:
+                    cached = None
+            else:
+                cached = a.get_cached_media(url)
         if a.drop_poisoned_media_cache(url, cached):
             cached = None
         file_id = cached.get("file_id") if cached else None
@@ -311,18 +319,24 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
         stream_fallback_url = None
         res = None
         was_cache_hit = bool(file_id)
+        pending_cache_write = None
 
         if not file_id:
             heavy_sem_acquired = False
+            status_25_task = None
+            status_100_task = None
             try:
-                await a.safe_edit_status(
-                    inline_message_id=inline_message_id,
-                    text=(
-                        f"{p_icon} <b>Загружаю {p_noun}...</b>\n"
-                        f"<code>[███░░░░░░░░░] 25%</code>\n"
-                        f"🔍 Подключаюсь и начинаю скачивание..."
-                    ),
-                    reply_markup=loading_kb,
+                # Не ждём сетевой RTT Telegram edit_message_text перед стартом скачивания
+                status_25_task = a.track_background_task(
+                    a.safe_edit_status(
+                        inline_message_id=inline_message_id,
+                        text=(
+                            f"{p_icon} <b>Загружаю {p_noun}...</b>\n"
+                            f"<code>[███░░░░░░░░░] 25%</code>\n"
+                            f"🔍 Подключаюсь и начинаю скачивание..."
+                        ),
+                        reply_markup=loading_kb,
+                    )
                 )
 
                 progress_cb = a.create_progress_reporter(
@@ -338,6 +352,8 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
                 telemetry.mark_download_start(f"inline:{target_platform}")
                 dl_marked = True
                 res = await download_video(url, user_id, progress_callback=progress_cb)
+                if status_25_task and not status_25_task.done():
+                    status_25_task.cancel()
                 if res and isinstance(res, dict) and res.get("file_path") and os.path.exists(res["file_path"]):
                     try:
                         dl_size = os.path.getsize(res["file_path"])
@@ -434,13 +450,15 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
                     return
 
                 if res and isinstance(res, dict) and res.get("file_path"):
-                    await a.safe_edit_status(
-                        inline_message_id=inline_message_id,
-                        text=(
-                            f"📤 <b>Отправляю {p_noun} в чат...</b>\n"
-                            f"<code>[████████████] 100%</code>"
-                        ),
-                        reply_markup=loading_kb,
+                    status_100_task = a.track_background_task(
+                        a.safe_edit_status(
+                            inline_message_id=inline_message_id,
+                            text=(
+                                f"📤 <b>Отправляю {p_noun} в чат...</b>\n"
+                                f"<code>[████████████] 100%</code>"
+                            ),
+                            reply_markup=loading_kb,
+                        )
                     )
 
                     is_photo = bool(res.get("is_photo"))
@@ -460,18 +478,29 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
                         performer=res.get("performer", ""),
                         duration=int(res.get("duration", 0)),
                     )
+                    if status_100_task and not status_100_task.done():
+                        status_100_task.cancel()
                     if file_id:
                         m_type = "audio" if is_audio else ("photo" if is_photo else "video")
-                        a.save_cached_media(
+                        c_title = res.get("title", "")
+                        c_plat = res.get("platform", "")
+                        c_author = res.get("author", "") or res.get("performer", "")
+                        c_music = res.get("music")
+                        c_music_info = res.get("music_info")
+                        db._set_cached_media_mem(
                             url,
-                            file_id,
-                            m_type,
-                            res.get("title", ""),
-                            res.get("platform", ""),
-                            res.get("author", "") or res.get("performer", ""),
-                            music=res.get("music"),
-                            music_info=res.get("music_info"),
+                            {
+                                "file_id": file_id,
+                                "media_type": m_type,
+                                "title": c_title,
+                                "platform": c_plat,
+                                "author": c_author,
+                                "music": c_music,
+                                "music_info": c_music_info,
+                            },
+                            db_path=a.DB_PATH,
                         )
+                        pending_cache_write = (url, file_id, m_type, c_title, c_plat, c_author, c_music, c_music_info)
                         try:
                             if os.path.exists(res["file_path"]):
                                 os.remove(res["file_path"])
@@ -546,6 +575,9 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
                     pass
                 return
             finally:
+                for _t in (status_25_task, status_100_task):
+                    if _t and not _t.done():
+                        _t.cancel()
                 if dl_marked:
                     telemetry.mark_download_end()
                     dl_marked = False
@@ -622,6 +654,21 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
                     else:
                         raise emm_err
                 logging.info(f"Successfully replaced inline message {inline_message_id} with media!")
+                if pending_cache_write:
+                    c_url, c_fid, c_mtype, c_title, c_plat, c_author, c_music, c_music_info = pending_cache_write
+                    if db.is_postgres(a.DB_PATH):
+                        a.track_background_task(
+                            db.run_db(
+                                a.save_cached_media,
+                                c_url, c_fid, c_mtype, c_title, c_plat, c_author,
+                                music=c_music, music_info=c_music_info,
+                            )
+                        )
+                    else:
+                        a.save_cached_media(
+                            c_url, c_fid, c_mtype, c_title, c_plat, c_author,
+                            music=c_music, music_info=c_music_info,
+                        )
                 telemetry.emit_event(
                     "inline",
                     user_id=user_id,

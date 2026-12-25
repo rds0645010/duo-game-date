@@ -111,7 +111,7 @@ async def _resolve_instagram_share_url(url: str, proxy: Optional[str] = None) ->
                     allow_redirects=True,
                     headers=EMBED_HEADERS,
                     proxy=p,
-                    timeout=aiohttp.ClientTimeout(total=3.5),
+                    timeout=aiohttp.ClientTimeout(total=2.2, sock_connect=1.6),
                 ) as resp:
                     target = str(resp.url)
                     if extract_shortcode(target):
@@ -337,7 +337,9 @@ def _extract_instagram_metadata_sync(url: str, proxy_url: str = None, cookie_fil
         'no_warnings': True,
         'skip_download': True,
         'extract_flat': False,
-        'socket_timeout': 10,
+        'cachedir': False,
+        'retries': 0,
+        'socket_timeout': 6,
         'http_headers': {
             'User-Agent': EMBED_HEADERS["User-Agent"],
             'Accept-Language': 'en-US,en;q=0.9',
@@ -867,7 +869,7 @@ async def _try_fast_reel_embed(
             embed_url,
             headers=EMBED_HEADERS,
             proxy=warp_proxy_url,
-            timeout=aiohttp.ClientTimeout(total=2.5),
+            timeout=aiohttp.ClientTimeout(total=1.8, sock_connect=1.4),
         ) as resp:
             if resp.status != 200:
                 return None

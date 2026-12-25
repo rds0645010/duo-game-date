@@ -17,7 +17,7 @@ from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_applicati
 
 import warp_proxy
 import youtube_service
-from downloader import detect_platform, download_video, FFMPEG_PATH, DOWNLOAD_DIR
+from downloader import detect_platform, download_video, get_cookies_diagnostics, FFMPEG_PATH, DOWNLOAD_DIR
 from . import app as _app
 from .admin import verify_telegram_init_data
 from . import monitoring as _monitoring
@@ -424,6 +424,7 @@ async def handle_api_warp(request):
             logging.warning(f"WARP check failed: {e}")
     data = warp_proxy.warp.status()
     data["youtube"] = youtube_service.get_last_diagnostic()
+    data["youtube_cookies"] = get_cookies_diagnostics("youtube")
     return web.json_response(data)
 
 
