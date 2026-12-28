@@ -113,7 +113,7 @@ except Exception as _js_e:
     logger.debug(f"JS runtime init notice: {_js_e}")
 
 # Regex patterns for supported platforms
-TIKTOK_REGEX = re.compile(r'https?://(?:(?:www|m|lite|v[mt])\.)?tiktok\.com/[^\s]+')
+TIKTOK_REGEX = tiktok_service.TIKTOK_REGEX
 YOUTUBE_REGEX = re.compile(
     r'https?://(?:www\.|m\.|music\.)?'
     r'(?:youtube\.com/(?:watch\?[^\s#]*v=|shorts/|live/|embed/|v/)|youtu\.be/)[^\s]+'
@@ -1402,7 +1402,7 @@ async def _download_instagram(clean_url: str, output_prefix: str, progress_callb
     )
 
 
-async def download_video(url: str, user_id: int, progress_callback=None):
+async def download_video(url: str, user_id: int, progress_callback=None, trace=None):
     """
     Главный диспетчер скачивания:
     - TikTok -> быстрый TikWM API (без водяного знака) + live progress;
@@ -1436,7 +1436,8 @@ async def download_video(url: str, user_id: int, progress_callback=None):
             download_locally=True,
             ffmpeg_path=FFMPEG_PATH,
             warp_proxy_module=warp_proxy,
-            progress_callback=progress_callback
+            progress_callback=progress_callback,
+            trace=trace,
         )
 
     # 2. YOUTUBE SHORTS / Обычные видео / Подкасты: полностью независимая система

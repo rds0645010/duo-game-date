@@ -5,6 +5,7 @@
 - Защищённые HTTP API эндпоинты /api/admin/* и страница /dashboard с CSP nonce.
 """
 
+import asyncio
 import csv
 import hmac
 import html
@@ -35,6 +36,26 @@ router = Router(name="monitoring")
 _BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _DASHBOARD_PATH = os.path.join(_BASE_DIR, "dashboard.html")
 _TG_WEBAPP_JS_PATH = os.path.join(_BASE_DIR, "telegram-web-app.js")
+
+_OVERVIEW_CACHE: Dict[str, Any] = {
+    "ts": 0.0,
+    "summaries": None,
+    "recent_events": None,
+    "recent_ts": 0.0,
+}
+_TIMESERIES_CACHE: Dict[str, tuple] = {}
+_OVERVIEW_SUMMARY_TTL = 15.0
+_OVERVIEW_EVENTS_TTL = 5.0
+_TIMESERIES_TTL = 20.0
+
+
+def clear_monitoring_cache() -> None:
+    """Сбрасывает короткий RAM-кэш админ-дашборда (полезно в тестах)."""
+    _OVERVIEW_CACHE["ts"] = 0.0
+    _OVERVIEW_CACHE["summaries"] = None
+    _OVERVIEW_CACHE["recent_events"] = None
+    _OVERVIEW_CACHE["recent_ts"] = 0.0
+    _TIMESERIES_CACHE.clear()
 
 _PERIOD_LABELS = {
     1: "Сегодня (UTC)",
@@ -220,8 +241,12 @@ async def cmd_admin(message: types.Message):
     if not a.is_bot_admin(user_id):
         await message.answer(a.admin_denied_text(user_id), parse_mode="HTML")
         return
+    if db.is_postgres(a.DB_PATH):
+        ov_text = await db.run_db(render_admin_overview_text, 1)
+    else:
+        ov_text = render_admin_overview_text(days=1)
     await message.answer(
-        render_admin_overview_text(days=1),
+        ov_text,
         reply_markup=build_admin_keyboard(1),
         parse_mode="HTML",
     )
@@ -238,7 +263,7 @@ async def handle_admin_callback(callback: types.CallbackQuery):
     data = callback.data or "adm:home"
     if data == "adm:home":
         await callback.answer()
-        text = render_admin_overview_text(days=1)
+        text = (await db.run_db(render_admin_overview_text, 1)) if db.is_postgres(a.DB_PATH) else render_admin_overview_text(days=1)
         kb = build_admin_keyboard(1)
     elif data.startswith("adm:p:"):
         try:
@@ -248,14 +273,14 @@ async def handle_admin_callback(callback: types.CallbackQuery):
         except (IndexError, ValueError):
             days = 1
         await callback.answer()
-        text = render_admin_overview_text(days=days)
+        text = (await db.run_db(render_admin_overview_text, days)) if db.is_postgres(a.DB_PATH) else render_admin_overview_text(days=days)
         kb = build_admin_keyboard(days)
     elif data == "adm:logs" or data.startswith("adm:logs:"):
         parts = data.split(":")
         src = parts[2] if len(parts) > 2 and parts[2] in ("db", "live") else "db"
         lvl = parts[3] if len(parts) > 3 and parts[3] in ("ALL", "WARNING", "ERROR", "SECURITY") else "WARNING"
         await callback.answer()
-        text = render_admin_logs_text(source=src, level=lvl)
+        text = (await db.run_db(render_admin_logs_text, src, lvl)) if db.is_postgres(a.DB_PATH) else render_admin_logs_text(source=src, level=lvl)
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
                 [
@@ -290,7 +315,11 @@ async def handle_admin_callback(callback: types.CallbackQuery):
         res = telemetry.reclaim_memory("manual_tg")
         notice = f"🧹 Память очищена: {res['before_mb']:.0f} → {res['after_mb']:.0f} МБ (освобождено {res['freed_mb']:.0f} МБ)"
         await callback.answer(f"Освобождено {res['freed_mb']:.0f} МБ")
-        text = render_admin_overview_text(days=days, notice=notice)
+        text = (
+            await db.run_db(render_admin_overview_text, days, notice)
+            if db.is_postgres(a.DB_PATH)
+            else render_admin_overview_text(days=days, notice=notice)
+        )
         kb = build_admin_keyboard(days)
     elif data == "adm:pclink":
         if not a.BOT_TOKEN:
@@ -407,13 +436,34 @@ async def handle_admin_overview(request: web.Request) -> web.Response:
     a = _app()
     mem = telemetry.get_memory_stats()
     st_db = db.get_storage_status(a.DB_PATH)
-    summaries = {
-        "1d": a.get_analytics_summary(1),
-        "7d": a.get_analytics_summary(7),
-        "30d": a.get_analytics_summary(30),
-        "365d": a.get_analytics_summary(365),
-        "all": a.get_analytics_summary(0),
-    }
+    use_pg_cache = db.is_postgres(a.DB_PATH)
+    now = time.monotonic()
+
+    def _fetch_all_summaries():
+        return {
+            "1d": a.get_analytics_summary(1),
+            "7d": a.get_analytics_summary(7),
+            "30d": a.get_analytics_summary(30),
+            "365d": a.get_analytics_summary(365),
+            "all": a.get_analytics_summary(0),
+        }
+
+    if use_pg_cache and _OVERVIEW_CACHE["summaries"] is not None and (now - _OVERVIEW_CACHE["ts"]) < _OVERVIEW_SUMMARY_TTL:
+        summaries = _OVERVIEW_CACHE["summaries"]
+    else:
+        summaries = await db.run_db(_fetch_all_summaries)
+        if use_pg_cache:
+            _OVERVIEW_CACHE["summaries"] = summaries
+            _OVERVIEW_CACHE["ts"] = time.monotonic()
+
+    if use_pg_cache and _OVERVIEW_CACHE["recent_events"] is not None and (now - _OVERVIEW_CACHE["recent_ts"]) < _OVERVIEW_EVENTS_TTL:
+        recent_events = _OVERVIEW_CACHE["recent_events"]
+    else:
+        recent_events = await db.run_db(a.get_recent_analytics_events, 30)
+        if use_pg_cache:
+            _OVERVIEW_CACHE["recent_events"] = recent_events
+            _OVERVIEW_CACHE["recent_ts"] = time.monotonic()
+
     return web.json_response({
         "memory": mem,
         "uptime_sec": mem["uptime_sec"],
@@ -424,8 +474,10 @@ async def handle_admin_overview(request: web.Request) -> web.Response:
         "youtube": youtube_service.get_last_diagnostic(),
         "instagram": instagram_service.get_last_diagnostic(),
         "tiktok": tiktok_service.get_last_diagnostic(),
+        "last_upload": a.get_last_upload_diag(),
+        "recent_traces": telemetry.get_recent_traces(5),
         "summaries": summaries,
-        "recent_events": a.get_recent_analytics_events(30),
+        "recent_events": recent_events,
         "server_time": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
     })
 
@@ -437,7 +489,15 @@ async def handle_admin_timeseries(request: web.Request) -> web.Response:
     period = request.query.get("period", "30d").strip().lower()
     if period not in ("24h", "7d", "30d", "1y", "all"):
         period = "30d"
-    series = a.get_analytics_timeseries(period)
+    use_pg_cache = db.is_postgres(a.DB_PATH)
+    now = time.monotonic()
+    cached_ts = _TIMESERIES_CACHE.get(period) if use_pg_cache else None
+    if cached_ts and (now - cached_ts[1]) < _TIMESERIES_TTL:
+        series = cached_ts[0]
+    else:
+        series = await db.run_db(a.get_analytics_timeseries, period)
+        if use_pg_cache:
+            _TIMESERIES_CACHE[period] = (series, time.monotonic())
     return web.json_response({"period": period, "series": series})
 
 
@@ -456,7 +516,9 @@ async def handle_admin_logs(request: web.Request) -> web.Response:
     except ValueError:
         limit = 120
     if source == "db":
-        logs = db.get_server_logs(level=level, search=q, category=category, limit=limit, db_path=a.DB_PATH)
+        logs = await db.run_db(
+            db.get_server_logs, level=level, search=q, category=category, limit=limit, db_path=a.DB_PATH
+        )
     else:
         logs = telemetry.get_recent_logs(level=level, search=q, limit=limit)
     return web.json_response({"logs": logs, "total": len(logs), "source": source})
@@ -490,7 +552,7 @@ async def handle_admin_export_csv(request: web.Request) -> web.Response:
     period = request.query.get("period", "30d").strip().lower()
     if period not in ("24h", "7d", "30d", "1y", "all"):
         period = "30d"
-    series = a.get_analytics_timeseries(period)
+    series = await db.run_db(a.get_analytics_timeseries, period)
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow(["period_bucket", "ok", "cache_hits", "errors", "users", "traffic_mb", "peak_ram_mb"])

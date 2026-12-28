@@ -303,6 +303,7 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
         plat_source = c_info.get("platform", "").capitalize() or "Медиа"
         target_platform = c_info.get("platform") or detect_platform(url) or "other"
         is_heavy = target_platform in ("youtube", "spotify", "soundcloud", "music")
+        trace = telemetry.DownloadTrace("inline", target_platform, user_id=user_id)
         dl_size = 0
         dl_marked = False
 
@@ -331,10 +332,11 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
         pending_cache_write = None
 
         if not file_id:
-            heavy_sem_acquired = False
+            sem_acquired = None
             status_25_task = None
             status_100_task = None
             try:
+                trace.step("cache_miss")
                 # Не ждём сетевой RTT Telegram edit_message_text перед стартом скачивания
                 status_25_task = a.track_background_task(
                     a.safe_edit_status(
@@ -356,13 +358,27 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
                     throttle_seconds=2.2,
                 )
                 if is_heavy:
-                    await a.HEAVY_MEDIA_SEMAPHORE.acquire()
-                    heavy_sem_acquired = True
+                    sem_to_use = a.HEAVY_MEDIA_SEMAPHORE
+                elif target_platform == "tiktok":
+                    sem_to_use = a.TIKTOK_SEMAPHORE
+                elif target_platform == "instagram":
+                    sem_to_use = a.INSTAGRAM_SEMAPHORE
+                else:
+                    sem_to_use = None
+                if sem_to_use is not None:
+                    if sem_to_use.locked():
+                        trace.step("queue_wait", target_platform)
+                    await sem_to_use.acquire()
+                    sem_acquired = sem_to_use
                 telemetry.mark_download_start(f"inline:{target_platform}")
                 dl_marked = True
                 t_dl0 = time.monotonic()
-                res = await download_video(url, user_id, progress_callback=progress_cb)
+                try:
+                    res = await download_video(url, user_id, progress_callback=progress_cb, trace=trace)
+                except TypeError:
+                    res = await download_video(url, user_id, progress_callback=progress_cb)
                 dl_ms = int((time.monotonic() - t_dl0) * 1000)
+                trace.step("dl_done", f"{dl_ms}ms")
                 if status_25_task and not status_25_task.done():
                     status_25_task.cancel()
                 if res and isinstance(res, dict) and res.get("file_path") and os.path.exists(res["file_path"]):
@@ -500,6 +516,7 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
                         width=int(res.get("width") or 0),
                         height=int(res.get("height") or 0),
                         direct_url=res.get("direct_url"),
+                        trace=trace,
                     )
                     upload_ms = int((time.monotonic() - t_up0) * 1000)
                     if status_100_task and not status_100_task.done():
@@ -564,6 +581,7 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
                 else:
                     raise Exception("download_failed")
             except Exception as e:
+                trace.finish("error", str(e)[:80])
                 logging.error(f"Inline download error for {url}: {e}")
                 tp_err = detect_platform(url)
                 telemetry.emit_event(
@@ -605,8 +623,8 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
                 if dl_marked:
                     telemetry.mark_download_end()
                     dl_marked = False
-                if heavy_sem_acquired:
-                    a.HEAVY_MEDIA_SEMAPHORE.release()
+                if sem_acquired is not None:
+                    sem_acquired.release()
                 if is_heavy or dl_size >= 5 * 1024 * 1024:
                     telemetry.reclaim_memory("inline_heavy")
 
@@ -712,6 +730,7 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
                     upload_ms=upload_ms,
                     size_bytes=dl_size,
                 )
+                trace.finish("cache_hit" if was_cache_hit else "ok", f"dl={dl_ms}ms up={upload_ms}ms")
             except Exception as edit_err:
                 logging.error(f"Failed to edit_message_media: {edit_err}")
                 err_kb = InlineKeyboardMarkup(inline_keyboard=[

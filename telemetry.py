@@ -18,7 +18,9 @@ import logging
 import os
 import re
 import sys
+import threading
 import time
+import uuid
 from collections import deque
 from typing import Any, Deque, Dict, List, Optional
 
@@ -40,6 +42,8 @@ _LAST_ALERT_TS = 0.0
 _ALERT_COOLDOWN_SEC = 15 * 60
 
 _LOG_BUFFER: Deque[Dict[str, Any]] = deque(maxlen=300)
+_RECENT_TRACES: Deque[Dict[str, Any]] = deque(maxlen=8)
+_TRACE_LOCK = threading.Lock()
 _LOG_HANDLER_INSTALLED = False
 _MEMORY_TUNED = False
 
@@ -179,6 +183,71 @@ def _schedule_log_persist(
     except Exception:
         _PENDING_LOG_WRITES = max(0, _PENDING_LOG_WRITES - 1)
         return False
+
+
+def _sanitize_trace_detail(detail: Any, max_len: int = 80) -> str:
+    txt = str(detail or "")
+    txt = re.sub(r"https?://\S+", "<url>", txt)
+    txt = redact_sensitive(txt)
+    txt = re.sub(r"\s+", " ", txt).strip()
+    return txt[:max_len]
+
+
+class DownloadTrace:
+    """Лёгкий пошаговый трейсер обработки ссылки (пишет +мс в логи и буфер /api/warp)."""
+
+    def __init__(self, mode: str, platform: str, user_id: int = 0, req_id: str = ""):
+        self.req_id = (req_id or uuid.uuid4().hex[:6]).strip()
+        self.mode = str(mode or "pm")
+        self.platform = str(platform or "unknown")
+        self.user_id = int(user_id or 0)
+        self.t0 = time.monotonic()
+        self.steps: List[Dict[str, Any]] = []
+        self._finished = False
+        logging.info(
+            "🧭 [TRACE %s] START mode=%s platform=%s user=%s",
+            self.req_id, self.mode, self.platform, self.user_id,
+        )
+
+    def step(self, name: str, detail: str = "") -> None:
+        ms = max(0, int((time.monotonic() - self.t0) * 1000))
+        safe_detail = _sanitize_trace_detail(detail, 80) if detail else ""
+        if len(self.steps) < 16:
+            self.steps.append({"step": str(name), "ms": ms, "detail": safe_detail})
+        logging.info(
+            "🧭 [TRACE %s] STEP %s%s (+%dms)",
+            self.req_id, name, f" {safe_detail}" if safe_detail else "", ms,
+        )
+
+    def finish(self, status: str = "ok", detail: str = "") -> None:
+        if self._finished:
+            return
+        self._finished = True
+        total_ms = max(0, int((time.monotonic() - self.t0) * 1000))
+        safe_detail = _sanitize_trace_detail(detail, 100) if detail else ""
+        logging.info(
+            "🧭 [TRACE %s] DONE status=%s%s (total=%dms)",
+            self.req_id, status, f" {safe_detail}" if safe_detail else "", total_ms,
+        )
+        entry = {
+            "id": self.req_id,
+            "at": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime()),
+            "mode": self.mode,
+            "platform": self.platform,
+            "status": str(status or "ok"),
+            "total_ms": total_ms,
+            "detail": safe_detail,
+            "steps": list(self.steps),
+        }
+        with _TRACE_LOCK:
+            _RECENT_TRACES.append(entry)
+
+
+def get_recent_traces(limit: int = 5) -> List[Dict[str, Any]]:
+    with _TRACE_LOCK:
+        items = list(_RECENT_TRACES)
+    items.reverse()
+    return items[:max(1, int(limit or 5))]
 
 
 def record_problem_event(

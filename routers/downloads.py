@@ -231,6 +231,7 @@ async def process_video_download(message: types.Message, url: str, received_ts: 
         return
 
     user_id = message.from_user.id
+    trace = telemetry.DownloadTrace("pm", platform, user_id=user_id)
     cached = await _get_cached_media_fast(a, clean_url)
     if a.drop_poisoned_media_cache(clean_url, cached):
         cached = None
@@ -238,6 +239,7 @@ async def process_video_download(message: types.Message, url: str, received_ts: 
         logging.info(f"Bypassing cache for potential album: {clean_url}")
         cached = None
     if cached and cached.get("file_id"):
+        trace.step("cache_hit", f"type={cached.get('media_type', 'video')}")
         plat_esc = html.escape(cached.get("platform", "Медиа").capitalize())
         f_id = cached["file_id"]
         m_type = cached.get("media_type", "video")
@@ -261,6 +263,7 @@ async def process_video_download(message: types.Message, url: str, received_ts: 
             p_lines.append(f"📱 <b>Источник:</b> {plat_esc}\n✨ <i>Скачано через @duo_play_date_bot (мгновенно из кэша ⚡)</i>")
             try:
                 await message.answer_photo(photo=f_id, caption="\n\n".join(p_lines), reply_markup=None, parse_mode="HTML")
+                trace.finish("cache_hit", "photo")
                 telemetry.emit_event("download", user_id=user_id, platform=cached.get("platform") or platform, mode="pm", status="cache_hit", duration_ms=int((time.monotonic() - t_start) * 1000))
                 return
             except Exception as e:
@@ -281,6 +284,7 @@ async def process_video_download(message: types.Message, url: str, received_ts: 
                     parse_mode="HTML",
                 )
                 telemetry.emit_event("download", user_id=user_id, platform=cached.get("platform") or platform, mode="pm", status="cache_hit", duration_ms=int((time.monotonic() - t_start) * 1000))
+                trace.finish("cache_hit", "audio")
                 return
             except Exception as e:
                 logging.warning(f"Failed to send cached audio file_id {f_id}: {e}")
@@ -298,9 +302,12 @@ async def process_video_download(message: types.Message, url: str, received_ts: 
             try:
                 await message.answer_video(video=f_id, caption="\n\n".join(v_lines), reply_markup=None, parse_mode="HTML")
                 telemetry.emit_event("download", user_id=user_id, platform=cached.get("platform") or platform, mode="pm", status="cache_hit", duration_ms=int((time.monotonic() - t_start) * 1000))
+                trace.finish("cache_hit", "video")
                 return
             except Exception as e:
                 logging.warning(f"Failed to send cached video file_id {f_id}: {e}")
+
+    trace.step("cache_miss")
 
     is_vip = str(user_id) in a.ADMIN_IDS
     c_info = detect_content_info(clean_url)
@@ -334,6 +341,7 @@ async def process_video_download(message: types.Message, url: str, received_ts: 
             async with lock:
                 pos = int(getattr(a, counter_attr, 0)) + 1
                 setattr(a, counter_attr, pos)
+            trace.step("queue_wait", f"pos={pos}")
             status_msg = await message.answer(
                 f"⏳ <b>В очереди на загрузку ({p_label})...</b>\n"
                 f"Твоя позиция: {pos}. Ожидаем завершения предыдущих загрузок 🚀",
@@ -373,9 +381,13 @@ async def process_video_download(message: types.Message, url: str, received_ts: 
 
         telemetry.mark_download_start(f"pm:{target_platform}")
         dl_marked = True
+        trace.step("status_25")
         progress_cb = a.create_progress_reporter(status_msg, c_info, throttle_seconds=1.6)
         t_dl0 = time.monotonic()
-        res = await download_video(clean_url, user_id, progress_callback=progress_cb)
+        try:
+            res = await download_video(clean_url, user_id, progress_callback=progress_cb, trace=trace)
+        except TypeError:
+            res = await download_video(clean_url, user_id, progress_callback=progress_cb)
         dl_ms = int((time.monotonic() - t_dl0) * 1000)
         if not res or not isinstance(res, dict):
             await a.safe_edit_status(
@@ -680,10 +692,12 @@ async def process_video_download(message: types.Message, url: str, received_ts: 
         use_plain_caption = False
         last_send_err = None
         upload_via = "file"
+        trace.step("upload_start", f"size={file_size // 1024}KB")
         t_up0 = time.monotonic()
 
         direct_u = res.get("direct_url")
         if a.can_try_telegram_direct_url(direct_u, res.get("platform") or target_platform, file_size):
+            trace.step("upload_direct_try")
             try:
                 direct_sent = await a.bot.send_video(
                     chat_id=message.chat.id,
@@ -702,6 +716,7 @@ async def process_video_download(message: types.Message, url: str, received_ts: 
                 if d_vid and getattr(d_vid, "file_id", None) and (d_sz is None or d_sz >= 16384):
                     sent = direct_sent
                     upload_via = "direct_url"
+                    trace.step("upload_direct_ok")
                 else:
                     if direct_sent and getattr(direct_sent, "message_id", None):
                         try:
@@ -709,14 +724,16 @@ async def process_video_download(message: types.Message, url: str, received_ts: 
                         except Exception:
                             pass
                     a.mark_telegram_direct_url_failed(direct_u)
+                    trace.step("upload_direct_fallback", "stub_small")
             except Exception as direct_err:
                 if not hasattr(direct_err, "retry_after"):
                     a.mark_telegram_direct_url_failed(direct_u)
+                trace.step("upload_direct_fallback", str(direct_err)[:60])
                 logging.info(f"Direct URL send_video fallback to file ({direct_err})")
 
         if sent is None:
             for attempt in range(1, 3):
-                video_input = FSInputFile(file_path, chunk_size=512 * 1024)
+                video_input = a.make_upload_input(file_path, file_size)
                 try:
                     if use_plain_caption:
                         sent = await a.bot.send_video(
@@ -749,6 +766,7 @@ async def process_video_download(message: types.Message, url: str, received_ts: 
                     err_l = str(send_err).lower()
                     if hasattr(send_err, "retry_after"):
                         wait_s = min(30.0, float(getattr(send_err, "retry_after")) + 0.5)
+                        trace.step("upload_retry", f"attempt={attempt} retry_after={wait_s:.1f}")
                         logging.warning(f"Telegram RetryAfter on send_video ({wait_s}s), retrying...")
                         await asyncio.sleep(wait_s)
                         continue
@@ -757,6 +775,7 @@ async def process_video_download(message: types.Message, url: str, received_ts: 
                         use_plain_caption = True
                         continue
                     if attempt < 2:
+                        trace.step("upload_retry", f"attempt={attempt} err={type(send_err).__name__}")
                         logging.warning(f"send_video attempt {attempt} failed ({send_err}), retrying once...")
                         await a.safe_edit_status(
                             status_msg,
@@ -811,8 +830,10 @@ async def process_video_download(message: types.Message, url: str, received_ts: 
             upload_ms=upload_ms,
             size_bytes=file_size,
         )
+        trace.finish("ok", f"via={upload_via} dl={dl_ms}ms up={upload_ms}ms")
 
     except Exception as e:
+        trace.finish("error", str(e)[:80])
         a.record_error("process_video_download", e, clean_url)
         telemetry.emit_event(
             "download",
@@ -901,7 +922,7 @@ async def handle_text_messages(message: types.Message):
             logging.info(f"⏭ [ДУБЛИКАТ] Пропускаю повторную ссылку от {user_id}: {clean_u}")
             return
 
-        if _user_active_downloads.get(user_id, 0) >= 1 and (now - _user_last_msg_ts.get(user_id, 0) < 5):
+        if _user_active_downloads.get(user_id, 0) >= 2 and (now - _user_last_msg_ts.get(user_id, 0) < 3):
             logging.info(f"⏭ [ОЧЕРЕДЬ] Пропускаю ссылку подряд от {user_id}: {clean_u}")
             return
 

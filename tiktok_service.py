@@ -183,8 +183,31 @@ def get_last_diagnostic() -> Dict[str, Any]:
     """Возвращает последнюю санитизированную диагностику TikTok."""
     return dict(_LAST_TIKTOK_DIAG)
 
-# Regex для распознавания ссылок TikTok
-TIKTOK_REGEX = re.compile(r'https?://(?:(?:www|m|lite|v[mt])\.)?tiktok\.com/[^\s]+')
+# Regex для распознавания всех форматов ссылок TikTok (браузер, Android, iOS, регионы, embed, modal_id)
+TIKTOK_REGEX = re.compile(
+    r'https?://(?:[a-z0-9-]+\.)?tiktok\.com/[^\s<>"\']+',
+    re.IGNORECASE,
+)
+
+
+def normalize_tiktok_url(url: str) -> str:
+    """Нормализует любые варианты ссылок TikTok (браузер, Android/iOS, regional, modal_id, embed, m.tiktok.com/v/)."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    m_modal = re.search(r"[?&]modal_id=(\d+)", raw, re.IGNORECASE)
+    if m_modal:
+        return f"https://www.tiktok.com/@_/video/{m_modal.group(1)}"
+    m_embed = re.search(r"/embed/(?:v\d+/)?(\d+)", raw, re.IGNORECASE)
+    if m_embed:
+        return f"https://www.tiktok.com/@_/video/{m_embed.group(1)}"
+    m_mob = re.search(r"m\.tiktok\.com/v/(\d+)", raw, re.IGNORECASE)
+    if m_mob:
+        return f"https://www.tiktok.com/@_/video/{m_mob.group(1)}"
+    low = raw.lower()
+    if "/video/" in low or "/photo/" in low:
+        return raw.split("?", 1)[0]
+    return raw
 
 # Зеркала и эндпоинты API TikWM
 TIKWM_ENDPOINTS = [
@@ -479,7 +502,7 @@ async def _resolve_tiktok_shortlink(url: str, proxy: Optional[str] = None) -> st
     Быстро разворачивает короткие ссылки vm.tiktok.com / vt.tiktok.com / /t/ по Location-заголовку
     (без скачивания HTML-тела и без ожидания WARP). При таймауте возвращает исходную ссылку.
     """
-    if not any(d in url for d in ("vm.tiktok.com", "vt.tiktok.com", "/t/")):
+    if not any(d in url.lower() for d in ("vm.tiktok.com", "vt.tiktok.com", "v.tiktok.com", "t.tiktok.com", "/t/", "/i18n/share/")):
         return url
     try:
         headers = {
@@ -502,8 +525,8 @@ async def _resolve_tiktok_shortlink(url: str, proxy: Optional[str] = None) -> st
                 if not loc:
                     break
                 next_url = urljoin(cur, loc)
-                if any(k in next_url for k in ("/video/", "/photo/", "/v/")):
-                    clean = next_url.split("?")[0]
+                if any(k in next_url.lower() for k in ("/video/", "/photo/", "/v/", "modal_id=")):
+                    clean = normalize_tiktok_url(next_url)
                     logger.info(f"🔗 Развернута короткая ссылка: {url} -> {clean}")
                     return clean
                 cur = next_url
@@ -562,16 +585,19 @@ async def _race_tiktok_fallbacks(
     return await _await_first_valid({t_ss, t_tm})
 
 
-async def parse_tiktok(url: str, proxy: Optional[str] = None, warp_proxy_module = None) -> Optional[Dict[str, Any]]:
+async def parse_tiktok(url: str, proxy: Optional[str] = None, warp_proxy_module = None, trace = None) -> Optional[Dict[str, Any]]:
     """
     Быстрый hedged-парсер TikTok:
-    - Если TikWM direct здоров: даёт ему фору 0.75с, иначе параллельно добирает SSSTik + Tikmate.
+    - Если TikWM direct здоров: даёт ему фору 0.6с, иначе параллельно добирает SSSTik + Tikmate + WARP-TikWM.
     - Если TikWM direct на cooldown: сразу параллельно гонит SSSTik + Tikmate (+ TikWM через WARP, если поднят).
     """
+    url = normalize_tiktok_url(url)
     resolved_url = await _resolve_tiktok_shortlink(url, proxy=proxy)
-    target_url = resolved_url.split("?")[0] if ("/photo/" in resolved_url or "/video/" in resolved_url) else resolved_url
+    if trace and resolved_url != url:
+        trace.step("tt_shortlink")
+    target_url = normalize_tiktok_url(resolved_url)
     existing_warp = warp_proxy_module.warp.proxy_url if (warp_proxy_module and hasattr(warp_proxy_module, "warp")) else None
-    is_photo_post = "/photo/" in url or "/photo/" in target_url or "/photo/" in resolved_url
+    is_photo_post = "/photo/" in url.lower() or "/photo/" in target_url.lower() or "/photo/" in resolved_url.lower()
 
     tikwm_on_cooldown = time.monotonic() < _TIKWM_DIRECT_FAIL_UNTIL
 
@@ -585,6 +611,8 @@ async def parse_tiktok(url: str, proxy: Optional[str] = None, warp_proxy_module 
             except Exception:
                 tw_res = None
             if _is_valid_parse_result(tw_res):
+                if trace:
+                    trace.step("tt_parse_ok", f"src={tw_res.get('source', 'tikwm')}")
                 logger.info(f"✅ [TikTok] Получено через {tw_res.get('source', 'tikwm')} (direct)")
                 return tw_res
             pending = set()
@@ -596,6 +624,8 @@ async def parse_tiktok(url: str, proxy: Optional[str] = None, warp_proxy_module 
             race_tasks.add(asyncio.create_task(_parse_tikwm(target_url, proxy=existing_warp, timeout_total=3.5)))
         winner = await _await_first_valid(race_tasks)
         if winner:
+            if trace:
+                trace.step("tt_parse_ok", f"src={winner.get('source', 'fallback')}")
             logger.info(f"✅ [TikTok] Получено через {winner.get('source', 'fallback')} (direct-race)")
             return winner
     else:
@@ -606,6 +636,8 @@ async def parse_tiktok(url: str, proxy: Optional[str] = None, warp_proxy_module 
             race_tasks.add(asyncio.create_task(_parse_tikwm(target_url, proxy=existing_warp, timeout_total=3.5)))
         winner = await _await_first_valid(race_tasks)
         if winner:
+            if trace:
+                trace.step("tt_parse_ok", f"src={winner.get('source', 'fallback')}")
             logger.info(f"✅ [TikTok] Получено через {winner.get('source', 'fallback')} (cooldown-race)")
             return winner
 
@@ -625,6 +657,8 @@ async def parse_tiktok(url: str, proxy: Optional[str] = None, warp_proxy_module 
             p_tasks.add(asyncio.create_task(_parse_tikmate(target_url, proxy=strat_proxy)))
         winner = await _await_first_valid(p_tasks)
         if winner:
+            if trace:
+                trace.step("tt_parse_ok", f"src={winner.get('source', 'fallback')} via={strat_name}")
             logger.info(f"✅ [TikTok] Получено через {winner.get('source', 'fallback')} ({strat_name}-race)")
             return winner
 
@@ -633,6 +667,8 @@ async def parse_tiktok(url: str, proxy: Optional[str] = None, warp_proxy_module 
         try:
             raced_raw = await _race_tiktok_fallbacks(url, proxy=None, is_photo_post=is_photo_post)
             if raced_raw:
+                if trace:
+                    trace.step("tt_parse_ok", f"src={raced_raw.get('source', 'raw')}")
                 return raced_raw
         except Exception:
             pass
@@ -734,7 +770,8 @@ async def download_tiktok(
     download_locally: bool = True,
     ffmpeg_path: str = None,
     warp_proxy_module = None,
-    progress_callback = None
+    progress_callback = None,
+    trace = None,
 ) -> Dict[str, Any]:
     """
     Полностью независимый конвейер загрузки TikTok:
@@ -742,6 +779,7 @@ async def download_tiktok(
     2. Если download_locally=True, быстро скачивает файл локально с увеличенным буфером.
     3. Поддерживает фото-карусели и наложение музыки на статичные слайды.
     """
+    clean_url = normalize_tiktok_url(clean_url)
     if not output_prefix:
         output_prefix = os.path.join(tempfile.gettempdir(), f"tt_{uuid.uuid4().hex[:8]}")
 
@@ -752,8 +790,13 @@ async def download_tiktok(
     tikwm_data = await _consume_prefetched_parse(clean_url)
     if tikwm_data:
         parse_ms = 0
+        if trace:
+            trace.step("tt_parse_prefetch_hit", f"src={tikwm_data.get('source', '')}")
     else:
-        tikwm_data = await parse_tiktok(clean_url, proxy=proxy_url, warp_proxy_module=warp_proxy_module)
+        try:
+            tikwm_data = await parse_tiktok(clean_url, proxy=proxy_url, warp_proxy_module=warp_proxy_module, trace=trace)
+        except TypeError:
+            tikwm_data = await parse_tiktok(clean_url, proxy=proxy_url, warp_proxy_module=warp_proxy_module)
         parse_ms = int((time.monotonic() - t_p0) * 1000)
     if not tikwm_data:
         # Резервный fallback на yt-dlp, если внешние API не ответили
@@ -812,9 +855,17 @@ async def download_tiktok(
                     video_url = cand_url
                     dl_via = cand_via
                     downloaded_ok = True
+                    if trace:
+                        try:
+                            sz_kb = os.path.getsize(dest_file) // 1024
+                        except OSError:
+                            sz_kb = 0
+                        trace.step("tt_stream_ok", f"via={dl_via} size={sz_kb}KB")
                     break
                 except Exception as dl_err:
                     last_dl_err = dl_err
+                    if trace:
+                        trace.step("tt_stream_err", f"{cand_via}:{str(dl_err)[:50]}")
                     logger.warning(f"TikTok local stream download failed ({cand_via}, {cand_url[:80]}): {dl_err}")
                     if os.path.exists(dest_file):
                         try:

@@ -631,7 +631,7 @@
           </div>
         </div>
         <div class="controls">
-          <button id="btn-auto" type="button" class="btn active" title="Автообновление каждые 10 сек">⏱ Авто (10с)</button>
+          <button id="btn-auto" type="button" class="btn active" title="Автообновление каждые 20 сек">⏱ Авто (20с)</button>
           <button id="btn-refresh" type="button" class="btn">🔄 Обновить</button>
           <button id="btn-theme" type="button" class="btn" title="Переключить тему">🌗 Тема</button>
         </div>
@@ -1213,18 +1213,25 @@
         return resp;
       }
 
-      async function refreshAll() {
+      async function refreshAll(includeTimeseries = true) {
         try {
-          const [ovResp, tsResp, lgResp] = await Promise.all([
+          const reqs = [
             apiFetch("/api/admin/overview"),
-            apiFetch("/api/admin/timeseries?period=" + encodeURIComponent(state.tsPeriod)),
             apiFetch("/api/admin/logs?source=" + encodeURIComponent(state.logSource) + "&level=" + encodeURIComponent(state.logLevel) + "&q=" + encodeURIComponent(state.logSearch) + "&limit=120")
-          ]);
-          const [ov, ts, lg] = await Promise.all([ovResp.json(), tsResp.json(), lgResp.json()]);
+          ];
+          if (includeTimeseries) {
+            reqs.push(apiFetch("/api/admin/timeseries?period=" + encodeURIComponent(state.tsPeriod)));
+          }
+          const resps = await Promise.all(reqs);
+          const ov = await resps[0].json();
+          const lg = await resps[1].json();
           showDashboard();
           renderOverview(ov);
-          state.lastSeries = ts.series || [];
-          renderChart(state.lastSeries);
+          if (includeTimeseries && resps[2]) {
+            const ts = await resps[2].json();
+            state.lastSeries = ts.series || [];
+            renderChart(state.lastSeries);
+          }
           renderLogs(lg.logs || []);
         } catch (err) {
           if (err && err.message !== "forbidden") {
@@ -1303,14 +1310,15 @@
         if (state.autoRefresh) {
           state.timerId = setInterval(() => {
             if (!document.hidden && !el("dashboard-main").classList.contains("hidden")) {
-              refreshAll();
+              state.autoTick = (state.autoTick || 0) + 1;
+              refreshAll(state.autoTick % 3 === 0);
             }
-          }, 10000);
+          }, 20000);
         }
       }
 
       function bindEvents() {
-        el("btn-refresh").addEventListener("click", refreshAll);
+        el("btn-refresh").addEventListener("click", () => refreshAll(true));
         el("btn-gc").addEventListener("click", () => runAction("gc"));
         el("btn-warp").addEventListener("click", () => runAction("warp_check"));
         el("btn-csv").addEventListener("click", exportCsv);
@@ -1318,7 +1326,7 @@
         el("btn-auto").addEventListener("click", () => {
           state.autoRefresh = !state.autoRefresh;
           el("btn-auto").classList.toggle("active", state.autoRefresh);
-          el("btn-auto").textContent = state.autoRefresh ? "⏱ Авто (10с)" : "⏸ Пауза";
+          el("btn-auto").textContent = state.autoRefresh ? "⏱ Авто (20с)" : "⏸ Пауза";
           restartAutoTimer();
         });
 

@@ -16,6 +16,7 @@ from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 
 import db
+import telemetry
 import warp_proxy
 import pot_provider
 import youtube_service
@@ -486,6 +487,7 @@ async def handle_api_warp(request):
     data["instagram"] = instagram_service.get_last_diagnostic()
     data["tiktok"] = tiktok_service.get_last_diagnostic()
     data["last_upload"] = _app().get_last_upload_diag()
+    data["recent_traces"] = telemetry.get_recent_traces(5)
     return web.json_response(data)
 
 

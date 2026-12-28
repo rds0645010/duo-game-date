@@ -6,6 +6,7 @@
 
 import os
 import re
+import socket
 import sys
 import logging
 import asyncio
@@ -21,7 +22,7 @@ import aiohttp
 from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, types
 from aiogram.client.session.aiohttp import AiohttpSession
-from aiogram.types import InlineKeyboardMarkup, FSInputFile
+from aiogram.types import InlineKeyboardMarkup, FSInputFile, BufferedInputFile
 
 from downloader import (
     detect_platform,
@@ -78,7 +79,7 @@ ADMIN_ID_RAW = os.getenv("ADMIN_ID", "").strip()
 ADMIN_IDS = set([x.strip() for x in ADMIN_ID_RAW.split(",") if x.strip()])
 DEBUG_API_KEY = os.getenv("DEBUG_API_KEY", "").strip()
 
-TIKTOK_SEMAPHORE = asyncio.Semaphore(3)
+TIKTOK_SEMAPHORE = asyncio.Semaphore(4)
 tiktok_waiting_count = 0
 tiktok_lock = asyncio.Lock()
 
@@ -298,7 +299,8 @@ STORAGE_CHANNEL_ID = os.getenv("STORAGE_CHANNEL_ID", "").strip()
 init_db()
 
 bot_session = AiohttpSession(timeout=180.0)
-bot_session._connector_init["keepalive_timeout"] = 75
+bot_session._connector_init["keepalive_timeout"] = 12
+bot_session._connector_init["family"] = socket.AF_INET
 bot_session._connector_init["enable_cleanup_closed"] = True
 bot = Bot(token=BOT_TOKEN, session=bot_session) if (BOT_TOKEN and BOT_TOKEN != "YOUR_BOT_TOKEN_HERE") else None
 dp = Dispatcher()
@@ -448,6 +450,21 @@ async def get_user_save_to_pm_fast(user_id: int) -> bool:
         return False
 
 
+def make_upload_input(file_path: str, file_size: int = 0):
+    """Для файлов <= 4 МБ отдаёт BufferedInputFile без aiofiles/thread-pool overhead."""
+    sz = int(file_size or 0)
+    if sz <= 0:
+        try:
+            sz = os.path.getsize(file_path)
+        except OSError:
+            sz = 0
+    if 0 < sz <= 4 * 1024 * 1024:
+        with open(file_path, "rb") as f:
+            data = f.read()
+        return BufferedInputFile(data, filename=os.path.basename(file_path), chunk_size=512 * 1024)
+    return FSInputFile(file_path, chunk_size=512 * 1024)
+
+
 async def upload_media_to_telegram(
     file_path: str,
     is_photo: bool = False,
@@ -461,6 +478,7 @@ async def upload_media_to_telegram(
     width: int = 0,
     height: int = 0,
     direct_url: Optional[str] = None,
+    trace=None,
 ):
     """Загружает файл в Telegram для получения постоянного CDN file_id."""
     if not file_path or not os.path.exists(file_path):
@@ -538,7 +556,7 @@ async def upload_media_to_telegram(
             if is_audio:
                 sent = await bot.send_audio(
                     chat_id=chat_id,
-                    audio=FSInputFile(file_path, chunk_size=512 * 1024),
+                    audio=make_upload_input(file_path, f_sz),
                     performer=performer,
                     title=title,
                     duration=duration,
@@ -552,7 +570,7 @@ async def upload_media_to_telegram(
             elif is_photo:
                 sent = await bot.send_photo(
                     chat_id=chat_id,
-                    photo=FSInputFile(file_path, chunk_size=512 * 1024),
+                    photo=make_upload_input(file_path, f_sz),
                     caption=use_caption,
                     parse_mode=parse_mode,
                     disable_notification=True,
@@ -562,6 +580,8 @@ async def upload_media_to_telegram(
                     f_id = sent.photo[-1].file_id
             else:
                 if can_try_telegram_direct_url(direct_url, (platform or "").lower(), f_sz):
+                    if trace:
+                        trace.step("upload_direct_try")
                     try:
                         direct_sent = await bot.send_video(
                             chat_id=chat_id,
@@ -580,19 +600,25 @@ async def upload_media_to_telegram(
                         if d_vid and getattr(d_vid, "file_id", None) and (d_sz is None or d_sz >= 16384):
                             sent = direct_sent
                             used_via = "direct_url"
+                            if trace:
+                                trace.step("upload_direct_ok")
                         else:
                             if direct_sent and getattr(direct_sent, "message_id", None) and chat_id > 0:
                                 await _delete_message_reliably(chat_id, direct_sent.message_id, max_attempts=2)
                             mark_telegram_direct_url_failed(direct_url)
+                            if trace:
+                                trace.step("upload_direct_fallback", "stub_small")
                     except Exception as direct_err:
                         if not hasattr(direct_err, "retry_after"):
                             mark_telegram_direct_url_failed(direct_url)
+                        if trace:
+                            trace.step("upload_direct_fallback", str(direct_err)[:60])
                         logging.info(f"Direct URL upload fallback to file ({direct_err})")
 
                 if sent is None:
                     sent = await bot.send_video(
                         chat_id=chat_id,
-                        video=FSInputFile(file_path, chunk_size=512 * 1024),
+                        video=make_upload_input(file_path, f_sz),
                         caption=use_caption,
                         parse_mode=parse_mode,
                         duration=opt_dur,
@@ -602,6 +628,8 @@ async def upload_media_to_telegram(
                         disable_notification=True,
                         request_timeout=up_timeout,
                     )
+                    if trace and sent and sent.video:
+                        trace.step("upload_file_ok", f"size={f_sz}")
                 if sent and sent.video:
                     f_id = sent.video.file_id
 
