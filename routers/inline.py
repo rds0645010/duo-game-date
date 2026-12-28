@@ -14,6 +14,8 @@ from typing import Optional
 
 import db
 import telemetry
+import tiktok_service
+import warp_proxy
 from aiogram import Router, F
 from aiogram.types import (
     InlineQuery,
@@ -177,14 +179,15 @@ async def inline_query_handler(inline_query: InlineQuery):
 
     inline_title = f"💌 Поделиться {p_noun}"
 
-    # 1. Кэш (RAM O(1), затем БД с жёстким таймаутом на Postgres, чтобы кнопка появлялась мгновенно)
+    # 1. Кэш (RAM hit/miss O(1), затем БД с жёстким таймаутом на Postgres, чтобы кнопка появлялась мгновенно)
     cached = db.get_cached_media_mem(clean_url, db_path=a.DB_PATH)
     if cached is None:
         if db.is_postgres(a.DB_PATH):
-            try:
-                cached = await asyncio.wait_for(db.run_db(a.get_cached_media, clean_url), timeout=0.45)
-            except asyncio.TimeoutError:
-                cached = None
+            if not db.is_media_cache_miss_mem(clean_url, db_path=a.DB_PATH):
+                try:
+                    cached = await asyncio.wait_for(db.run_db(a.get_cached_media, clean_url), timeout=0.25)
+                except asyncio.TimeoutError:
+                    cached = None
         else:
             cached = a.get_cached_media(clean_url)
     if a.drop_poisoned_media_cache(clean_url, cached):
@@ -263,6 +266,8 @@ async def inline_query_handler(inline_query: InlineQuery):
     )
     try:
         await inline_query.answer(results=[article_result], cache_time=0, is_personal=True)
+        if platform == "tiktok" and a.bot is not None:
+            a.track_background_task(tiktok_service.prefetch_parse(clean_url, warp_proxy_module=warp_proxy))
     except Exception as ans_err:
         logging.error(f"Error answering inline query: {ans_err}")
 
@@ -308,10 +313,11 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
         cached = db.get_cached_media_mem(url, db_path=a.DB_PATH)
         if cached is None:
             if db.is_postgres(a.DB_PATH):
-                try:
-                    cached = await asyncio.wait_for(db.run_db(a.get_cached_media, url), timeout=0.45)
-                except Exception:
-                    cached = None
+                if not db.is_media_cache_miss_mem(url, db_path=a.DB_PATH):
+                    try:
+                        cached = await asyncio.wait_for(db.run_db(a.get_cached_media, url), timeout=0.25)
+                    except Exception:
+                        cached = None
             else:
                 cached = a.get_cached_media(url)
         if a.drop_poisoned_media_cache(url, cached):
@@ -401,7 +407,10 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
                         "created_at": time.time(),
                         "_bg_task": res.get("_bg_task"),
                     }
-                    a.save_slideshow_session_db(sid, a._slideshow_cache[sid])
+                    if db.is_postgres(a.DB_PATH):
+                        a.track_background_task(db.run_db(a.save_slideshow_session_db, sid, dict(a._slideshow_cache[sid])))
+                    else:
+                        a.save_slideshow_session_db(sid, a._slideshow_cache[sid])
 
                     first_file = photos[0] if (photos and os.path.exists(photos[0])) else None
                     first_u = photo_urls[0] if photo_urls else None
@@ -411,7 +420,10 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
                     ) if first_file else None
                     if first_fid:
                         a._slideshow_cache[sid]["file_ids"][0] = first_fid
-                        a.save_slideshow_session_db(sid, a._slideshow_cache[sid])
+                        if db.is_postgres(a.DB_PATH):
+                            a.track_background_task(db.run_db(a.save_slideshow_session_db, sid, dict(a._slideshow_cache[sid])))
+                        else:
+                            a.save_slideshow_session_db(sid, a._slideshow_cache[sid])
 
                     media_target = first_fid or first_u
                     if not media_target:
@@ -600,7 +612,7 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
 
         media_src = file_id or stream_fallback_url
         if media_src:
-            caption_enabled = a.get_user_inline_caption(user_id)
+            caption_enabled = await a.get_user_inline_caption_fast(user_id)
             title = ""
             author = ""
             plat = ""

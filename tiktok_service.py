@@ -19,16 +19,129 @@ _SSSTIK_TOKEN: str = ""
 _SSSTIK_TOKEN_TS: float = 0.0
 _SSSTIK_TOKEN_TTL: float = 900.0
 _TIKWM_DIRECT_FAIL_UNTIL: float = 0.0
-_TIKWM_COOLDOWN_SEC: float = 180.0
+_TIKWM_COOLDOWN_SEC: float = 90.0
+_PARSE_CACHE: Dict[str, tuple] = {}
+_PARSE_CACHE_TTL: float = 90.0
+_PARSE_CACHE_MAX: int = 32
+_PREFETCH_INFLIGHT: Dict[str, asyncio.Task] = {}
 _LAST_TIKTOK_DIAG: Dict[str, Any] = {}
 
 
 def reset_tiktok_state() -> None:
-    """Сбрасывает кэш токена SSSTik и cooldown TikWM (полезно в тестах)."""
+    """Сбрасывает кэш токена SSSTik, кэш предзагрузки и cooldown TikWM (полезно в тестах)."""
     global _SSSTIK_TOKEN, _SSSTIK_TOKEN_TS, _TIKWM_DIRECT_FAIL_UNTIL
     _SSSTIK_TOKEN = ""
     _SSSTIK_TOKEN_TS = 0.0
     _TIKWM_DIRECT_FAIL_UNTIL = 0.0
+    _PARSE_CACHE.clear()
+    _PREFETCH_INFLIGHT.clear()
+
+
+def _decode_tikcdn_url(url: str) -> Optional[str]:
+    """Декодирует исходный прямой CDN URL TikTok из обёртки tikcdn.io/ssstik/<base64>."""
+    if not url or "tikcdn.io" not in url:
+        return None
+    m_b64 = re.search(r"tikcdn\.io/ssstik/(?:m/)?([A-Za-z0-9_-]+)", url)
+    if not m_b64:
+        return None
+    try:
+        b = m_b64.group(1).replace("-", "+").replace("_", "/")
+        b += "=" * ((4 - len(b) % 4) % 4)
+        dec = base64.b64decode(b).decode("utf-8", errors="ignore").strip()
+        if dec.startswith(("https://", "http://")):
+            return dec
+    except Exception:
+        return None
+    return None
+
+
+def _cache_key_tt(url: str) -> str:
+    if not url:
+        return ""
+    u = url.strip()
+    return u.split("?")[0] if ("/video/" in u or "/photo/" in u) else u
+
+
+async def prefetch_parse(url: str, warp_proxy_module=None) -> Optional[Dict[str, Any]]:
+    """Фоновая предзагрузка метаданных TikTok в момент показа inline-кнопки."""
+    key = _cache_key_tt(url)
+    if not key:
+        return None
+    now = time.monotonic()
+    entry = _PARSE_CACHE.get(key)
+    if entry and (now - entry[1]) < _PARSE_CACHE_TTL:
+        return dict(entry[0])
+    inflight = _PREFETCH_INFLIGHT.get(key)
+    if inflight and not inflight.done():
+        try:
+            res = await inflight
+            return dict(res) if isinstance(res, dict) else None
+        except Exception:
+            return None
+
+    async def _run():
+        try:
+            res = await parse_tiktok(url, warp_proxy_module=warp_proxy_module)
+            if _is_valid_parse_result(res):
+                _PARSE_CACHE[key] = (dict(res), time.monotonic())
+                if len(_PARSE_CACHE) > _PARSE_CACHE_MAX:
+                    oldest_k = min(_PARSE_CACHE.items(), key=lambda kv: kv[1][1])[0]
+                    _PARSE_CACHE.pop(oldest_k, None)
+            return res
+        finally:
+            _PREFETCH_INFLIGHT.pop(key, None)
+
+    task = asyncio.create_task(_run())
+    _PREFETCH_INFLIGHT[key] = task
+    try:
+        res = await task
+        return dict(res) if isinstance(res, dict) else None
+    except Exception:
+        return None
+
+
+async def warm_ssstik_token(proxy: Optional[str] = None) -> bool:
+    """Прогревает s_tt токен SSSTik при старте сервера (0 МБ RAM, экономит ~2 с на первом фоллбэке)."""
+    global _SSSTIK_TOKEN, _SSSTIK_TOKEN_TS
+    if _SSSTIK_TOKEN and (time.monotonic() - _SSSTIK_TOKEN_TS) < _SSSTIK_TOKEN_TTL:
+        return True
+    try:
+        session = await http_pool.get_http_session()
+        async with session.get(
+            "https://ssstik.io/en",
+            headers={"User-Agent": DEFAULT_HEADERS["User-Agent"]},
+            proxy=proxy,
+            timeout=aiohttp.ClientTimeout(total=2.5, sock_connect=1.8),
+        ) as r_init:
+            if r_init.status == 200:
+                html_init = await r_init.text()
+                m_tt = re.search(r's_tt\s*=\s*[\'"]([^\'"]+)[\'"]', html_init)
+                if m_tt:
+                    _SSSTIK_TOKEN = m_tt.group(1)
+                    _SSSTIK_TOKEN_TS = time.monotonic()
+                    return True
+    except Exception as e:
+        logger.debug(f"SSSTik warm_ssstik_token skipped: {e}")
+    return False
+
+
+async def _consume_prefetched_parse(url: str) -> Optional[Dict[str, Any]]:
+    key = _cache_key_tt(url)
+    if not key:
+        return None
+    entry = _PARSE_CACHE.pop(key, None)
+    if entry and (time.monotonic() - entry[1]) < _PARSE_CACHE_TTL:
+        return dict(entry[0])
+    inflight = _PREFETCH_INFLIGHT.get(key)
+    if inflight and not inflight.done():
+        try:
+            res = await asyncio.wait_for(asyncio.shield(inflight), timeout=3.0)
+            _PARSE_CACHE.pop(key, None)
+            if _is_valid_parse_result(res):
+                return dict(res)
+        except Exception:
+            pass
+    return None
 
 
 def _sanitize_tt_error(err: Any) -> str:
@@ -45,6 +158,7 @@ def _record_tiktok_diag(
     *,
     source: str = "",
     path: str = "",
+    dl_via: str = "",
     parse_ms: int = 0,
     dl_ms: int = 0,
     size_bytes: int = 0,
@@ -56,6 +170,7 @@ def _record_tiktok_diag(
         "at": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime()),
         "source": str(source or ""),
         "path": str(path or ""),
+        "dl_via": str(dl_via or ""),
         "parse_ms": max(0, int(parse_ms or 0)),
         "dl_ms": max(0, int(dl_ms or 0)),
         "size_bytes": max(0, int(size_bytes or 0)),
@@ -216,7 +331,8 @@ async def _parse_ssstik(url: str, proxy: Optional[str] = None) -> Optional[Dict[
 
                 # 2. Сценарий: Обычное видео
                 if raw_media_links:
-                    return {
+                    dec_cdn = _decode_tikcdn_url(raw_media_links[0])
+                    out_v = {
                         "success": True,
                         "platform": "tiktok",
                         "source": "ssstik",
@@ -234,6 +350,9 @@ async def _parse_ssstik(url: str, proxy: Optional[str] = None) -> Optional[Dict[
                         "comment_count": 0,
                         "share_count": 0
                     }
+                    if dec_cdn:
+                        out_v["direct_cdn_url"] = dec_cdn
+                    return out_v
     except Exception as err:
         logger.debug(f"SSSTik parse error: {err}")
     return None
@@ -276,7 +395,7 @@ async def _parse_tikmate(url: str, proxy: Optional[str] = None) -> Optional[Dict
 async def _parse_tikwm(
     url: str,
     proxy: Optional[str] = None,
-    timeout_total: float = 2.0,
+    timeout_total: float = 3.5,
 ) -> Optional[Dict[str, Any]]:
     """Парсит TikTok через TikWM API (hd=0 для минимальной задержки, с адаптивным cooldown при сбое)."""
     global _TIKWM_DIRECT_FAIL_UNTIL
@@ -458,8 +577,8 @@ async def parse_tiktok(url: str, proxy: Optional[str] = None, warp_proxy_module 
 
     # 1. Прямая стратегия (hedged race)
     if not tikwm_on_cooldown:
-        t_tw = asyncio.create_task(_parse_tikwm(target_url, proxy=None, timeout_total=2.2))
-        done, pending = await asyncio.wait({t_tw}, timeout=0.75)
+        t_tw = asyncio.create_task(_parse_tikwm(target_url, proxy=None, timeout_total=3.5))
+        done, pending = await asyncio.wait({t_tw}, timeout=0.6)
         if t_tw in done:
             try:
                 tw_res = t_tw.result()
@@ -473,6 +592,8 @@ async def parse_tiktok(url: str, proxy: Optional[str] = None, warp_proxy_module 
         race_tasks.add(asyncio.create_task(_parse_ssstik(target_url, proxy=None)))
         if not is_photo_post:
             race_tasks.add(asyncio.create_task(_parse_tikmate(target_url, proxy=None)))
+        if existing_warp:
+            race_tasks.add(asyncio.create_task(_parse_tikwm(target_url, proxy=existing_warp, timeout_total=3.5)))
         winner = await _await_first_valid(race_tasks)
         if winner:
             logger.info(f"✅ [TikTok] Получено через {winner.get('source', 'fallback')} (direct-race)")
@@ -482,7 +603,7 @@ async def parse_tiktok(url: str, proxy: Optional[str] = None, warp_proxy_module 
         if not is_photo_post:
             race_tasks.add(asyncio.create_task(_parse_tikmate(target_url, proxy=None)))
         if existing_warp:
-            race_tasks.add(asyncio.create_task(_parse_tikwm(target_url, proxy=existing_warp, timeout_total=2.2)))
+            race_tasks.add(asyncio.create_task(_parse_tikwm(target_url, proxy=existing_warp, timeout_total=3.5)))
         winner = await _await_first_valid(race_tasks)
         if winner:
             logger.info(f"✅ [TikTok] Получено через {winner.get('source', 'fallback')} (cooldown-race)")
@@ -524,10 +645,12 @@ async def download_file_stream(
     output_path: str,
     max_size_bytes: int = 50 * 1024 * 1024,
     proxy: Optional[str] = None,
-    progress_callback = None
+    progress_callback = None,
+    allow_slow_abort: bool = False,
 ) -> str:
     """
-    Высокоскоростная потоковая загрузка файла с буфером 1 МБ, поддержкой прокси/WARP и прогресс-бара.
+    Высокоскоростная потоковая загрузка файла с буфером 1 МБ, защитой от ползущих прокси-CDN,
+    поддержкой прокси/WARP и прогресс-бара.
     """
     import time
     ref = "https://ssstik.io/" if ("tikcdn.io" in url or "ssstik" in url) else (
@@ -552,7 +675,7 @@ async def download_file_stream(
                 url,
                 headers=headers,
                 proxy=cur_proxy,
-                timeout=aiohttp.ClientTimeout(total=16, sock_connect=4, sock_read=6),
+                timeout=aiohttp.ClientTimeout(total=12, sock_connect=3.0, sock_read=4.5),
             ) as resp:
                 if resp.status != 200:
                     raise Exception(f"HTTP {resp.status} while downloading TikTok stream")
@@ -574,10 +697,16 @@ async def download_file_stream(
                         if downloaded > max_size_bytes:
                             raise Exception("file_too_large")
                         f.write(chunk)
+                        elapsed = time.time() - t0
+                        speed = downloaded / elapsed if elapsed > 0.05 else 0
+                        eta = (total - downloaded) / speed if (speed > 0 and total > downloaded) else 0
+                        if allow_slow_abort and elapsed >= 3.5:
+                            is_crawling = (total == 0 and downloaded < 1.2 * 1024 * 1024) or (
+                                total > 0 and downloaded < total and speed < 350 * 1024 and eta > 7.0
+                            )
+                            if is_crawling and speed < 350 * 1024:
+                                raise Exception(f"slow_stream:{int(speed / 1024)}KB/s")
                         if progress_callback:
-                            elapsed = time.time() - t0
-                            speed = downloaded / elapsed if elapsed > 0.05 else 0
-                            eta = (total - downloaded) / speed if (speed > 0 and total > downloaded) else 0
                             try:
                                 cb_res = progress_callback(downloaded, total, speed, eta)
                                 if asyncio.iscoroutine(cb_res):
@@ -620,8 +749,12 @@ async def download_tiktok(
     proxy_url = warp_proxy_module.warp.proxy_url if (warp_proxy_module and hasattr(warp_proxy_module, "warp")) else None
 
     t_p0 = time.monotonic()
-    tikwm_data = await parse_tiktok(clean_url, proxy=proxy_url, warp_proxy_module=warp_proxy_module)
-    parse_ms = int((time.monotonic() - t_p0) * 1000)
+    tikwm_data = await _consume_prefetched_parse(clean_url)
+    if tikwm_data:
+        parse_ms = 0
+    else:
+        tikwm_data = await parse_tiktok(clean_url, proxy=proxy_url, warp_proxy_module=warp_proxy_module)
+        parse_ms = int((time.monotonic() - t_p0) * 1000)
     if not tikwm_data:
         # Резервный fallback на yt-dlp, если внешние API не ответили
         t_d0 = time.monotonic()
@@ -656,16 +789,33 @@ async def download_tiktok(
             t_d0 = time.monotonic()
             downloaded_ok = False
             last_dl_err = None
+            dl_via = ""
 
+            stream_candidates = []
+            direct_cdn_u = tikwm_data.get("direct_cdn_url")
+            if direct_cdn_u and direct_cdn_u != video_url:
+                stream_candidates.append((direct_cdn_u, "direct_cdn", True))
             if video_url:
+                stream_candidates.append((video_url, "proxy_cdn" if "tikcdn.io" in video_url else "primary", True))
+
+            for cand_url, cand_via, cand_abort in stream_candidates:
                 try:
-                    await download_file_stream(video_url, dest_file, proxy=proxy_url, progress_callback=progress_callback)
+                    await download_file_stream(
+                        cand_url,
+                        dest_file,
+                        proxy=proxy_url,
+                        progress_callback=progress_callback,
+                        allow_slow_abort=cand_abort,
+                    )
                     if not is_valid_mp4_file(dest_file, allow_audio=False):
                         raise Exception("invalid_mp4_stream")
+                    video_url = cand_url
+                    dl_via = cand_via
                     downloaded_ok = True
+                    break
                 except Exception as dl_err:
                     last_dl_err = dl_err
-                    logger.warning(f"TikTok local stream download failed ({video_url[:80]}): {dl_err}")
+                    logger.warning(f"TikTok local stream download failed ({cand_via}, {cand_url[:80]}): {dl_err}")
                     if os.path.exists(dest_file):
                         try:
                             os.remove(dest_file)
@@ -693,27 +843,35 @@ async def download_tiktok(
                                 except Exception as alt_err:
                                     last_dl_err = alt_err
                                     continue
-                                alt_url = alt_res.get("video_url") if alt_res else None
-                                if not alt_url:
+                                if not alt_res:
                                     continue
-                                try:
-                                    await download_file_stream(alt_url, dest_file, proxy=proxy_url, progress_callback=progress_callback)
-                                    if is_valid_mp4_file(dest_file, allow_audio=False):
-                                        video_url = alt_url
-                                        source = str(alt_res.get("source") or p_name.lower())
-                                        downloaded_ok = True
-                                        logger.info(f"✅ [TikTok] Видео восстановлено через fallback {p_name}")
-                                        break
-                                    if os.path.exists(dest_file):
-                                        os.remove(dest_file)
-                                except Exception as alt_err:
-                                    last_dl_err = alt_err
-                                    logger.debug(f"TikTok fallback {p_name} failed: {alt_err}")
-                                    if os.path.exists(dest_file):
-                                        try:
+                                alt_candidates = []
+                                if alt_res.get("direct_cdn_url"):
+                                    alt_candidates.append((alt_res["direct_cdn_url"], "direct_cdn"))
+                                if alt_res.get("video_url") and alt_res.get("video_url") != alt_res.get("direct_cdn_url"):
+                                    alt_candidates.append((alt_res["video_url"], f"alt_{p_name.lower()}"))
+                                for alt_url, alt_via in alt_candidates:
+                                    try:
+                                        await download_file_stream(alt_url, dest_file, proxy=proxy_url, progress_callback=progress_callback)
+                                        if is_valid_mp4_file(dest_file, allow_audio=False):
+                                            video_url = alt_url
+                                            dl_via = alt_via
+                                            source = str(alt_res.get("source") or p_name.lower())
+                                            downloaded_ok = True
+                                            logger.info(f"✅ [TikTok] Видео восстановлено через fallback {p_name} ({alt_via})")
+                                            break
+                                        if os.path.exists(dest_file):
                                             os.remove(dest_file)
-                                        except OSError:
-                                            pass
+                                    except Exception as alt_err:
+                                        last_dl_err = alt_err
+                                        logger.debug(f"TikTok fallback {p_name} ({alt_via}) failed: {alt_err}")
+                                        if os.path.exists(dest_file):
+                                            try:
+                                                os.remove(dest_file)
+                                            except OSError:
+                                                pass
+                                if downloaded_ok:
+                                    break
                     finally:
                         for task in pending:
                             task.cancel()
@@ -736,7 +894,7 @@ async def download_tiktok(
                         sz = os.path.getsize(yt_res["file_path"]) if os.path.exists(yt_res["file_path"]) else 0
                         yt_res["platform"] = "tiktok"
                         yt_res["source"] = "ytdlp"
-                        _record_tiktok_diag(True, source="ytdlp", path="ytdlp_stream_fallback", parse_ms=parse_ms, dl_ms=dl_ms, size_bytes=sz)
+                        _record_tiktok_diag(True, source="ytdlp", path="ytdlp_stream_fallback", dl_via="ytdlp", parse_ms=parse_ms, dl_ms=dl_ms, size_bytes=sz)
                         logger.info("✅ [TikTok] Видео восстановлено через yt-dlp fallback")
                         return yt_res
                 except Exception as yt_fb_err:
@@ -759,8 +917,10 @@ async def download_tiktok(
                     width = mp4_meta["width"]
                 if height <= 0 and mp4_meta.get("height"):
                     height = mp4_meta["height"]
+        else:
+            dl_via = "none"
 
-        _record_tiktok_diag(True, source=source, path="video", parse_ms=parse_ms, dl_ms=dl_ms, size_bytes=filesize)
+        _record_tiktok_diag(True, source=source, path="video", dl_via=dl_via, parse_ms=parse_ms, dl_ms=dl_ms, size_bytes=filesize)
         return {
             "file_path": dest_file if download_locally else None,
             "direct_url": video_url,

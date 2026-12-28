@@ -400,6 +400,54 @@ def mark_telegram_direct_url_failed(direct_url: Optional[str]) -> None:
         _TG_DIRECT_URL_COOLDOWN[host] = time.monotonic() + _TG_DIRECT_URL_COOLDOWN_SEC
 
 
+_LAST_UPLOAD_DIAG: dict = {}
+
+
+def record_last_upload_diag(platform: str, mode: str, via: str, upload_ms: int, size_bytes: int, ok: bool = True) -> None:
+    global _LAST_UPLOAD_DIAG
+    _LAST_UPLOAD_DIAG = {
+        "ok": bool(ok),
+        "at": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime()),
+        "platform": str(platform or ""),
+        "mode": str(mode or ""),
+        "via": str(via or ""),
+        "upload_ms": max(0, int(upload_ms or 0)),
+        "size_bytes": max(0, int(size_bytes or 0)),
+    }
+
+
+def get_last_upload_diag() -> dict:
+    return dict(_LAST_UPLOAD_DIAG)
+
+
+async def get_user_inline_caption_fast(user_id: int) -> bool:
+    if not user_id:
+        return True
+    if not db.is_postgres(DB_PATH):
+        return get_user_inline_caption(user_id)
+    cap_mem, _ = db._get_user_settings_mem(user_id, db_path=DB_PATH)
+    if cap_mem is not None:
+        return cap_mem
+    try:
+        return bool(await asyncio.wait_for(db.run_db(get_user_inline_caption, user_id), timeout=0.30))
+    except Exception:
+        return True
+
+
+async def get_user_save_to_pm_fast(user_id: int) -> bool:
+    if not user_id:
+        return False
+    if not db.is_postgres(DB_PATH):
+        return get_user_save_to_pm(user_id)
+    _, pm_mem = db._get_user_settings_mem(user_id, db_path=DB_PATH)
+    if pm_mem is not None:
+        return pm_mem
+    try:
+        return bool(await asyncio.wait_for(db.run_db(get_user_save_to_pm, user_id), timeout=0.30))
+    except Exception:
+        return False
+
+
 async def upload_media_to_telegram(
     file_path: str,
     is_photo: bool = False,
@@ -428,7 +476,7 @@ async def upload_media_to_telegram(
             f"✨ <i>Сохранено при отправке через @duo_play_date_bot</i>"
         )
 
-    should_save_in_pm = (not force_ephemeral) and bool(target_user_id and get_user_save_to_pm(target_user_id))
+    should_save_in_pm = (not force_ephemeral) and bool(target_user_id and await get_user_save_to_pm_fast(target_user_id))
     storage_id = get_storage_channel_id()
 
     owner_id = None
@@ -484,6 +532,8 @@ async def upload_media_to_telegram(
             parse_mode = "HTML" if use_caption else None
             sent = None
             f_id = None
+            used_via = "file"
+            t_cand0 = time.monotonic()
 
             if is_audio:
                 sent = await bot.send_audio(
@@ -529,6 +579,7 @@ async def upload_media_to_telegram(
                         d_sz = getattr(d_vid, "file_size", None) if d_vid else None
                         if d_vid and getattr(d_vid, "file_id", None) and (d_sz is None or d_sz >= 16384):
                             sent = direct_sent
+                            used_via = "direct_url"
                         else:
                             if direct_sent and getattr(direct_sent, "message_id", None) and chat_id > 0:
                                 await _delete_message_reliably(chat_id, direct_sent.message_id, max_attempts=2)
@@ -555,6 +606,14 @@ async def upload_media_to_telegram(
                     f_id = sent.video.file_id
 
             if f_id:
+                record_last_upload_diag(
+                    platform=platform or "media",
+                    mode="inline",
+                    via=used_via,
+                    upload_ms=int((time.monotonic() - t_cand0) * 1000),
+                    size_bytes=f_sz,
+                    ok=True,
+                )
                 if not keep_message and chat_id > 0:
                     deleted = await _delete_message_reliably(
                         chat_id, sent.message_id, delay_seconds=0.0, max_attempts=3
@@ -876,6 +935,12 @@ async def warm_up_warp():
     except Exception as e:
         logging.debug(f"HTTP pool pre-warm notice: {e}")
 
+    try:
+        import tiktok_service as _tt_warm
+        track_background_task(_tt_warm.warm_ssstik_token())
+    except Exception as e:
+        logging.debug(f"SSSTik token pre-warm notice: {e}")
+
     status = warp_proxy.warp.status()
     if not status["enabled"]:
         logging.info("WARP отключён (WARP_ENABLED=false)")
@@ -989,7 +1054,7 @@ async def main():
     from concurrent.futures import ThreadPoolExecutor
 
     # Ограничиваем пул потоков asyncio.to_thread для экономии RAM на многоядерных хостах Render
-    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=4))
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=6))
 
     if not BOT_TOKEN or BOT_TOKEN == "YOUR_BOT_TOKEN_HERE":
         print("⚠️ ВНИМАНИЕ: BOT_TOKEN не указан в .env файле!")

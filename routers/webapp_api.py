@@ -15,6 +15,7 @@ from aiogram.filters import CommandStart, CommandObject, Command
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo, MenuButtonWebApp, MenuButtonDefault
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 
+import db
 import warp_proxy
 import pot_provider
 import youtube_service
@@ -39,7 +40,10 @@ async def cmd_start(message: types.Message, command: CommandObject = None):
     a = _app()
     user = message.from_user
     logging.info(f"🚀 [КОМАНДА /start] от {user.id} (@{user.username or user.first_name}) args={command.args if command else None}")
-    a.save_user(user_id=user.id, username=user.username, first_name=user.first_name)
+    if db.is_postgres(a.DB_PATH):
+        a.track_background_task(db.run_db(a.save_user, user_id=user.id, username=user.username, first_name=user.first_name))
+    else:
+        a.save_user(user_id=user.id, username=user.username, first_name=user.first_name)
 
     app_link = a.get_app_url()
 
@@ -481,6 +485,7 @@ async def handle_api_warp(request):
     data["youtube_cookies"] = get_cookies_diagnostics("youtube")
     data["instagram"] = instagram_service.get_last_diagnostic()
     data["tiktok"] = tiktok_service.get_last_diagnostic()
+    data["last_upload"] = _app().get_last_upload_diag()
     return web.json_response(data)
 
 

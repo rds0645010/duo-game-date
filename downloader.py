@@ -404,7 +404,7 @@ async def download_file_from_url(
         url,
         headers=headers,
         proxy=proxy,
-        timeout=aiohttp.ClientTimeout(total=28, sock_connect=5, sock_read=10),
+        timeout=aiohttp.ClientTimeout(total=24, sock_connect=3.5, sock_read=6.0),
     ) as resp:
         if resp.status != 200:
             raise Exception(f"HTTP {resp.status} while downloading video")

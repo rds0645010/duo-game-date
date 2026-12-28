@@ -11,11 +11,13 @@ import json
 import time
 import uuid
 import asyncio
+import functools
 import logging
 import os
 import queue
 import sqlite3
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any, List, Callable, Tuple
@@ -36,6 +38,9 @@ _USER_SETTINGS_TTL = 600.0
 _MEDIA_CACHE_MEM: Dict[Tuple[str, str], Tuple[Dict[str, Any], float]] = {}
 _MEDIA_CACHE_MAX = 300
 _MEDIA_CACHE_TTL = 1800.0
+_MEDIA_MISS_MEM: Dict[Tuple[str, str], float] = {}
+_MEDIA_MISS_MAX = 300
+_MEDIA_MISS_TTL = 20.0
 _DL_TOKEN_MEM: Dict[Tuple[str, str], Tuple[str, Optional[str], float]] = {}
 _DL_TOKEN_MAX = 500
 _DL_TOKEN_TTL = 7200.0
@@ -133,6 +138,7 @@ def _set_cached_media_mem(url: str, data: Dict[str, Any], db_path: str = None) -
         for k in {canon_k, clean_u}:
             if k:
                 _MEDIA_CACHE_MEM[(ns, k)] = (val, now)
+                _MEDIA_MISS_MEM.pop((ns, k), None)
         _mem_prune(_MEDIA_CACHE_MEM, _MEDIA_CACHE_MAX, _MEDIA_CACHE_TTL, now)
 
 
@@ -142,6 +148,51 @@ def _evict_cached_media_mem(keys: List[str], db_path: str = None) -> None:
         for k in keys:
             if k:
                 _MEDIA_CACHE_MEM.pop((ns, k), None)
+                _MEDIA_MISS_MEM.pop((ns, k), None)
+
+
+def is_media_cache_miss_mem(url: str, db_path: str = None) -> bool:
+    """Проверяет короткий отрицательный RAM-кэш промахов video_cache."""
+    if not url:
+        return False
+    ns = _db_ns(db_path)
+    clean_u = url.split("?")[0].strip().rstrip("/")
+    canon_k = get_canonical_media_key(url)
+    now = time.monotonic()
+    with _MEM_CACHE_LOCK:
+        for k in (canon_k, clean_u):
+            if not k:
+                continue
+            ts = _MEDIA_MISS_MEM.get((ns, k))
+            if ts is None:
+                continue
+            if (now - ts) > _MEDIA_MISS_TTL:
+                _MEDIA_MISS_MEM.pop((ns, k), None)
+                continue
+            return True
+    return False
+
+
+def _set_media_cache_miss_mem(url: str, db_path: str = None) -> None:
+    if not url:
+        return
+    ns = _db_ns(db_path)
+    clean_u = url.split("?")[0].strip().rstrip("/")
+    canon_k = get_canonical_media_key(url)
+    now = time.monotonic()
+    with _MEM_CACHE_LOCK:
+        for k in {canon_k, clean_u}:
+            if k:
+                _MEDIA_MISS_MEM[(ns, k)] = now
+        if len(_MEDIA_MISS_MEM) > _MEDIA_MISS_MAX:
+            expired = [mk for mk, ts in _MEDIA_MISS_MEM.items() if (now - ts) > _MEDIA_MISS_TTL]
+            for mk in expired:
+                _MEDIA_MISS_MEM.pop(mk, None)
+            if len(_MEDIA_MISS_MEM) > _MEDIA_MISS_MAX:
+                overflow = len(_MEDIA_MISS_MEM) - _MEDIA_MISS_MAX
+                oldest = sorted(_MEDIA_MISS_MEM.items(), key=lambda kv: kv[1])[:overflow]
+                for mk, _ in oldest:
+                    _MEDIA_MISS_MEM.pop(mk, None)
 
 
 def _set_dl_token_mem(token: str, url: str, file_path: Optional[str] = None, db_path: str = None) -> None:
@@ -351,7 +402,7 @@ def _acquire_pg_conn(pg):
                 _safe_close_pg_conn(conn)
                 continue
         return conn
-    return pg.connect(get_database_url(), connect_timeout=10)
+    return pg.connect(get_database_url(), connect_timeout=5)
 
 
 def _release_pg_conn(conn, broken: bool = False) -> None:
@@ -411,9 +462,22 @@ def get_db_connection(db_path: str = None):
             conn.close()
 
 
+_DB_EXECUTOR: Optional[ThreadPoolExecutor] = None
+_DB_EXECUTOR_LOCK = threading.Lock()
+
+
+def _get_db_executor() -> ThreadPoolExecutor:
+    global _DB_EXECUTOR
+    with _DB_EXECUTOR_LOCK:
+        if _DB_EXECUTOR is None:
+            _DB_EXECUTOR = ThreadPoolExecutor(max_workers=3, thread_name_prefix="db_io")
+        return _DB_EXECUTOR
+
+
 async def run_db(func: Callable, *args, **kwargs):
-    """Выполняет синхронную операцию БД в thread pool, не блокируя event loop."""
-    return await asyncio.to_thread(func, *args, **kwargs)
+    """Выполняет синхронную операцию БД в выделенном пуле потоков (не ждёт yt-dlp/ffmpeg)."""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_get_db_executor(), functools.partial(func, *args, **kwargs))
 
 
 def _init_postgres_schema(conn: _PgConnAdapter) -> None:
@@ -1931,6 +1995,7 @@ def get_cached_media(url: str, db_path: str = None) -> Optional[Dict[str, Any]]:
         }
         _set_cached_media_mem(url, data, db_path=db_path)
         return dict(data)
+    _set_media_cache_miss_mem(url, db_path=db_path)
     return None
 
 

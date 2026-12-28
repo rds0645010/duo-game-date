@@ -67,12 +67,14 @@ def _save_user_nonblocking(a, user_id: int, username, first_name) -> None:
         a.save_user(user_id=user_id, username=username, first_name=first_name)
 
 
-async def _get_cached_media_fast(a, url: str, timeout: float = 0.55):
-    """Быстрый поиск кэша: сначала RAM (0 мс), при промахе на Postgres — мягкий таймаут."""
+async def _get_cached_media_fast(a, url: str, timeout: float = 0.25):
+    """Быстрый поиск кэша: сначала RAM hit/miss (0 мс), при промахе на Postgres — жёсткий таймаут."""
     mem = db.get_cached_media_mem(url, db_path=a.DB_PATH)
     if mem:
         return mem
     if db.is_postgres(a.DB_PATH):
+        if db.is_media_cache_miss_mem(url, db_path=a.DB_PATH):
+            return None
         try:
             return await asyncio.wait_for(db.run_db(a.get_cached_media, url), timeout=timeout)
         except Exception:
@@ -412,7 +414,10 @@ async def process_video_download(message: types.Message, url: str, received_ts: 
                 "created_at": time.time(),
                 "_bg_task": res.get("_bg_task"),
             }
-            a.save_slideshow_session_db(sid, a._slideshow_cache[sid])
+            if db.is_postgres(a.DB_PATH):
+                a.track_background_task(db.run_db(a.save_slideshow_session_db, sid, dict(a._slideshow_cache[sid])))
+            else:
+                a.save_slideshow_session_db(sid, a._slideshow_cache[sid])
 
             first_media = FSInputFile(photos[0]) if (photos and os.path.exists(photos[0])) else photo_urls[0]
             caption = make_slide_caption(a._slideshow_cache[sid], 0, total_slides)
@@ -422,12 +427,18 @@ async def process_video_download(message: types.Message, url: str, received_ts: 
                 sent = await message.answer_video(video=first_media, caption=caption, reply_markup=kb, parse_mode="HTML")
                 if sent and sent.video:
                     a._slideshow_cache[sid]["file_ids"][0] = sent.video.file_id
-                    a.save_slideshow_session_db(sid, a._slideshow_cache[sid])
+                    if db.is_postgres(a.DB_PATH):
+                        a.track_background_task(db.run_db(a.save_slideshow_session_db, sid, dict(a._slideshow_cache[sid])))
+                    else:
+                        a.save_slideshow_session_db(sid, a._slideshow_cache[sid])
             else:
                 sent = await message.answer_photo(photo=first_media, caption=caption, reply_markup=kb, parse_mode="HTML")
                 if sent and sent.photo:
                     a._slideshow_cache[sid]["file_ids"][0] = sent.photo[-1].file_id
-                    a.save_slideshow_session_db(sid, a._slideshow_cache[sid])
+                    if db.is_postgres(a.DB_PATH):
+                        a.track_background_task(db.run_db(a.save_slideshow_session_db, sid, dict(a._slideshow_cache[sid])))
+                    else:
+                        a.save_slideshow_session_db(sid, a._slideshow_cache[sid])
 
             try:
                 await status_msg.delete()
@@ -668,6 +679,7 @@ async def process_video_download(message: types.Message, url: str, received_ts: 
         sent = None
         use_plain_caption = False
         last_send_err = None
+        upload_via = "file"
         t_up0 = time.monotonic()
 
         direct_u = res.get("direct_url")
@@ -689,6 +701,7 @@ async def process_video_download(message: types.Message, url: str, received_ts: 
                 d_sz = getattr(d_vid, "file_size", None) if d_vid else None
                 if d_vid and getattr(d_vid, "file_id", None) and (d_sz is None or d_sz >= 16384):
                     sent = direct_sent
+                    upload_via = "direct_url"
                 else:
                     if direct_sent and getattr(direct_sent, "message_id", None):
                         try:
@@ -754,6 +767,14 @@ async def process_video_download(message: types.Message, url: str, received_ts: 
                     raise last_send_err
 
         upload_ms = int((time.monotonic() - t_up0) * 1000)
+        a.record_last_upload_diag(
+            platform=res.get("platform") or target_platform,
+            mode="pm",
+            via=upload_via,
+            upload_ms=upload_ms,
+            size_bytes=file_size,
+            ok=bool(sent and sent.video and sent.video.file_id),
+        )
         if video_edit_task and not video_edit_task.done():
             video_edit_task.cancel()
 

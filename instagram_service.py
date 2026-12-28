@@ -148,26 +148,35 @@ def extract_shortcode(url: str) -> Optional[str]:
 
 
 async def _resolve_instagram_share_url(url: str, proxy: Optional[str] = None) -> str:
-    """Разворачивает /share/... ссылки Instagram через редирект до канонического /reel/ или /p/ URL."""
+    """Быстро разворачивает /share/... ссылки Instagram по Location-заголовку без скачивания HTML."""
     if "/share/" not in (url or "").lower():
         return url
+    from urllib.parse import urljoin
     attempts = [proxy, None] if proxy else [None]
     try:
         session = await http_pool.get_http_session()
         for p in attempts:
+            cur = url
             try:
-                async with session.get(
-                    url,
-                    allow_redirects=True,
-                    headers=EMBED_HEADERS,
-                    proxy=p,
-                    timeout=aiohttp.ClientTimeout(total=2.2, sock_connect=1.6),
-                ) as resp:
-                    target = str(resp.url)
-                    if extract_shortcode(target):
-                        clean = target.split("?")[0]
-                        logger.info(f"🔗 [Instagram] Развернута share-ссылка: {url} -> {clean}")
-                        return clean
+                for _ in range(3):
+                    async with session.get(
+                        cur,
+                        allow_redirects=False,
+                        headers=EMBED_HEADERS,
+                        proxy=p,
+                        timeout=aiohttp.ClientTimeout(total=1.5, sock_connect=1.0),
+                    ) as resp:
+                        if resp.status not in (301, 302, 303, 307, 308):
+                            break
+                        loc = (resp.headers.get("Location") or "").strip()
+                        if not loc:
+                            break
+                        next_url = urljoin(cur, loc)
+                        if extract_shortcode(next_url):
+                            clean = next_url.split("?")[0]
+                            logger.info(f"🔗 [Instagram] Развернута share-ссылка: {url} -> {clean}")
+                            return clean
+                        cur = next_url
             except Exception:
                 continue
     except Exception as e:
@@ -791,7 +800,29 @@ def _merge_av_ffmpeg_sync(video_path: str, audio_path: str, output_path: str, ff
         return False
 
 
-def _select_ig_formats(formats: List[Dict[str, Any]], max_height: int = 1280):
+def _est_ig_bytes(fmt: Dict[str, Any], duration: int = 0) -> int:
+    sz = fmt.get("filesize") or fmt.get("filesize_approx") or 0
+    if sz:
+        return int(sz)
+    tbr = fmt.get("tbr") or 0
+    if tbr and duration > 0:
+        return int(float(tbr) * 125.0 * float(duration))
+    return 0
+
+
+def _pick_ig_fast_format(candidates: List[Dict[str, Any]], duration: int = 0, soft_max_bytes: int = 12 * 1024 * 1024) -> Dict[str, Any]:
+    if len(candidates) > 1:
+        # Предпочитаем чёткий >= 640p в пределах ~12 МБ, чтобы 25 МБ 1080p Reels не тормозили загрузку и Telegram
+        fast_fit = [
+            f for f in candidates
+            if (f.get("height") or 0) >= 640 and 0 < _est_ig_bytes(f, duration) <= soft_max_bytes
+        ]
+        if fast_fit:
+            return max(fast_fit, key=lambda f: (f.get("height") or 0, f.get("tbr") or 0))
+    return max(candidates, key=lambda f: (f.get("height") or 0, f.get("tbr") or 0))
+
+
+def _select_ig_formats(formats: List[Dict[str, Any]], max_height: int = 1280, duration: int = 0):
     v_all = [f for f in (formats or []) if f.get("url") and f.get("vcodec") not in (None, "none")]
     a_all = [f for f in (formats or []) if f.get("url") and f.get("acodec") not in (None, "none") and f.get("vcodec") in (None, "none")]
     muxed = [
@@ -800,14 +831,14 @@ def _select_ig_formats(formats: List[Dict[str, Any]], max_height: int = 1280):
     ]
     muxed_fit = [f for f in muxed if (f.get("height") or 0) <= max_height] or muxed
     if muxed_fit:
-        best_m = max(muxed_fit, key=lambda f: (f.get("height") or 0, f.get("tbr") or 0))
+        best_m = _pick_ig_fast_format(muxed_fit, duration=duration)
         return best_m, None, None
     v_only = [f for f in v_all if f.get("acodec") in (None, "none")]
     v_mp4 = [f for f in v_only if (f.get("ext") in (None, "mp4") or "avc" in str(f.get("vcodec") or "").lower())] or v_only
     v_fit = [f for f in v_mp4 if (f.get("height") or 0) <= max_height] or v_mp4
     a_m4a = [f for f in a_all if (f.get("ext") in (None, "m4a", "mp4") or "mp4a" in str(f.get("acodec") or "").lower())] or a_all
     if v_fit and a_m4a:
-        best_v = max(v_fit, key=lambda f: (f.get("height") or 0, f.get("tbr") or 0))
+        best_v = _pick_ig_fast_format(v_fit, duration=duration)
         best_a = max(a_m4a, key=lambda f: (f.get("abr") or f.get("tbr") or 0))
         return None, best_v, best_a
     return None, None, None
@@ -834,11 +865,14 @@ async def _try_ytdlp_meta_direct_cdn(
     v_tmp = f"{output_prefix}.v.mp4"
     a_tmp = f"{output_prefix}.a.m4a"
     try:
+        t_m0 = time.monotonic()
         info = await asyncio.to_thread(meta_fn, clean_url, warp_proxy_url, None)
+        meta_ms = int((time.monotonic() - t_m0) * 1000)
         if not info or info.get("entries"):
             return None
+        dur_sec = int(info.get("duration") or 0)
         formats = info.get("formats") or []
-        best_m, best_v, best_a = _select_ig_formats(formats, max_height=1280)
+        best_m, best_v, best_a = _select_ig_formats(formats, max_height=1280, duration=dur_sec)
         if not best_m and not (best_v and best_a and ffmpeg_path and os.path.exists(ffmpeg_path)):
             return None
 
@@ -851,15 +885,20 @@ async def _try_ytdlp_meta_direct_cdn(
         music_info = {"title": track_name, "author": artist_name or ""} if track_name else None
 
         validator = lambda p: _validate_reel_mp4(p, is_valid_mp4_func)
+        dl_ms = 0
+        merge_ms = 0
         if best_m:
+            t_d0 = time.monotonic()
             ok = await _download_cdn_direct_first(
                 best_m["url"], dest, warp_proxy_url, download_file_func,
                 progress_callback=progress_callback, validate_func=validator,
             )
+            dl_ms = int((time.monotonic() - t_d0) * 1000)
             if not ok:
                 return None
             mode_tag = "muxed"
         else:
+            t_d0 = time.monotonic()
             ok_v, ok_a = await asyncio.gather(
                 _download_cdn_direct_first(
                     best_v["url"], v_tmp, warp_proxy_url, download_file_func,
@@ -872,28 +911,46 @@ async def _try_ytdlp_meta_direct_cdn(
                     validate_func=lambda p: bool(os.path.exists(p) and os.path.getsize(p) > 1024),
                 ),
             )
+            dl_ms = int((time.monotonic() - t_d0) * 1000)
             if not (ok_v and ok_a):
                 return None
+            t_fg0 = time.monotonic()
             merged = await asyncio.to_thread(_merge_av_ffmpeg_sync, v_tmp, a_tmp, dest, ffmpeg_path)
+            merge_ms = int((time.monotonic() - t_fg0) * 1000)
             if not merged or not validator(dest):
                 return None
             mode_tag = "dash-parallel"
 
         size = os.path.getsize(dest)
-        logger.info(f"⚡ [Instagram] Split-plane ({mode_tag}) прямой CDN ({size / 1048576:.1f} МБ)")
+        chosen_fmt = best_m or best_v or {}
+        width = int(chosen_fmt.get("width") or info.get("width") or 0)
+        height = int(chosen_fmt.get("height") or info.get("height") or 0)
+        logger.info(
+            f"⚡ [Instagram] Split-plane ({mode_tag}) прямой CDN ({size / 1048576:.1f} МБ, "
+            f"meta={meta_ms}мс, dl={dl_ms}мс, merge={merge_ms}мс)"
+        )
         return {
             "file_path": dest,
             "platform": "instagram",
             "title": title,
             "author": author,
             "filesize": size,
-            "duration": int(info.get("duration") or 0),
+            "duration": dur_sec,
+            "width": width,
+            "height": height,
             "digg_count": likes,
             "comment_count": comments,
             "share_count": 0,
             "music": track_name,
             "music_info": music_info,
             "original_url": clean_url,
+            "_ig_timing": {
+                "meta_ms": meta_ms,
+                "dl_ms": dl_ms,
+                "merge_ms": merge_ms,
+                "mode": mode_tag,
+                "size_bytes": size,
+            },
         }
     except Exception as e:
         logger.debug(f"[Instagram] Split-plane meta direct CDN skipped: {e}")
@@ -1086,7 +1143,15 @@ async def download_instagram(
             extract_meta_func=extract_meta_func,
         )
         if split_res:
-            _record_diag(True, path="split_plane", elapsed_ms=_elapsed_ms(), attempts=attempts_log, has_cookies=bool(cookie_file))
+            ig_timing = split_res.pop("_ig_timing", None) or {}
+            _record_diag(
+                True,
+                path="split_plane",
+                elapsed_ms=_elapsed_ms(),
+                attempts=attempts_log,
+                has_cookies=bool(cookie_file),
+                **ig_timing,
+            )
             return split_res
         attempts_log.append("split_plane: miss")
 
