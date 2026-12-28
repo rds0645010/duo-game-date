@@ -347,7 +347,7 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
                     content_info_or_name=c_info,
                     inline_message_id=inline_message_id,
                     reply_markup=loading_kb,
-                    throttle_seconds=1.2,
+                    throttle_seconds=2.2,
                 )
                 if is_heavy:
                     await a.HEAVY_MEDIA_SEMAPHORE.acquire()
@@ -441,7 +441,9 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
                         )
                     except Exception as emm_err:
                         if hasattr(emm_err, "retry_after"):
-                            await asyncio.sleep(getattr(emm_err, "retry_after") + 0.2)
+                            wait_s = getattr(emm_err, "retry_after") + 0.2
+                            logging.warning(f"Inline slideshow edit_message_media RetryAfter ({wait_s:.1f}s), waiting...")
+                            await asyncio.sleep(wait_s)
                             await a.bot.edit_message_media(
                                 inline_message_id=inline_message_id,
                                 media=media_cls(media=media_target, caption=caption, parse_mode="HTML"),
@@ -483,6 +485,9 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
                         platform=res.get("platform", ""),
                         performer=res.get("performer", ""),
                         duration=int(res.get("duration", 0)),
+                        width=int(res.get("width") or 0),
+                        height=int(res.get("height") or 0),
+                        direct_url=res.get("direct_url"),
                     )
                     upload_ms = int((time.monotonic() - t_up0) * 1000)
                     if status_100_task and not status_100_task.done():
@@ -642,6 +647,9 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
                         media=media_src,
                         caption=caption,
                         parse_mode="HTML" if caption else None,
+                        duration=(int(res.get("duration") or 0) or None) if res else None,
+                        width=(int(res.get("width") or 0) or None) if res else None,
+                        height=(int(res.get("height") or 0) or None) if res else None,
                         supports_streaming=True,
                     )
                 t_emm0 = time.monotonic()
@@ -653,7 +661,9 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
                     )
                 except Exception as emm_err:
                     if hasattr(emm_err, "retry_after"):
-                        await asyncio.sleep(getattr(emm_err, "retry_after") + 0.2)
+                        wait_s = getattr(emm_err, "retry_after") + 0.2
+                        logging.warning(f"Inline edit_message_media RetryAfter ({wait_s:.1f}s), waiting...")
+                        await asyncio.sleep(wait_s)
                         await a.bot.edit_message_media(
                             inline_message_id=inline_message_id,
                             media=media_obj,

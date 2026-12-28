@@ -1,17 +1,72 @@
 import os
 import re
+import time
 import uuid
 import html as py_html
 import base64
 import tempfile
 import asyncio
 import logging
+from urllib.parse import urljoin
 import aiohttp
 from typing import Optional, Dict, Any, List
 
 import http_pool
 
 logger = logging.getLogger("tiktok_service")
+
+_SSSTIK_TOKEN: str = ""
+_SSSTIK_TOKEN_TS: float = 0.0
+_SSSTIK_TOKEN_TTL: float = 900.0
+_TIKWM_DIRECT_FAIL_UNTIL: float = 0.0
+_TIKWM_COOLDOWN_SEC: float = 180.0
+_LAST_TIKTOK_DIAG: Dict[str, Any] = {}
+
+
+def reset_tiktok_state() -> None:
+    """Сбрасывает кэш токена SSSTik и cooldown TikWM (полезно в тестах)."""
+    global _SSSTIK_TOKEN, _SSSTIK_TOKEN_TS, _TIKWM_DIRECT_FAIL_UNTIL
+    _SSSTIK_TOKEN = ""
+    _SSSTIK_TOKEN_TS = 0.0
+    _TIKWM_DIRECT_FAIL_UNTIL = 0.0
+
+
+def _sanitize_tt_error(err: Any) -> str:
+    txt = str(err or "")
+    txt = re.sub(r"\x1b\[[0-9;]*m", "", txt)
+    txt = re.sub(r"https?://\S+", "<url>", txt)
+    txt = re.sub(r"(?i)(token|cookie|sessionid|signature|sig|key)=[^&\s]+", r"\1=<redacted>", txt)
+    txt = re.sub(r"\s+", " ", txt).strip()
+    return txt[:140]
+
+
+def _record_tiktok_diag(
+    ok: bool,
+    *,
+    source: str = "",
+    path: str = "",
+    parse_ms: int = 0,
+    dl_ms: int = 0,
+    size_bytes: int = 0,
+    error: str = "",
+) -> None:
+    global _LAST_TIKTOK_DIAG
+    _LAST_TIKTOK_DIAG = {
+        "ok": bool(ok),
+        "at": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime()),
+        "source": str(source or ""),
+        "path": str(path or ""),
+        "parse_ms": max(0, int(parse_ms or 0)),
+        "dl_ms": max(0, int(dl_ms or 0)),
+        "size_bytes": max(0, int(size_bytes or 0)),
+        "tikwm_cooldown": bool(time.monotonic() < _TIKWM_DIRECT_FAIL_UNTIL),
+        "error": _sanitize_tt_error(error) if error else "",
+    }
+
+
+def get_last_diagnostic() -> Dict[str, Any]:
+    """Возвращает последнюю санитизированную диагностику TikTok."""
+    return dict(_LAST_TIKTOK_DIAG)
 
 # Regex для распознавания ссылок TikTok
 TIKTOK_REGEX = re.compile(r'https?://(?:(?:www|m|lite|v[mt])\.)?tiktok\.com/[^\s]+')
@@ -54,10 +109,12 @@ def is_valid_mp4_file(file_path: str, allow_audio: bool = False) -> bool:
 async def _parse_ssstik(url: str, proxy: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """
     Высоконадежный парсер TikTok через SSSTik (для видео, фото-слайдшоу, каруселей и музыки).
-    Работает мгновенно (< 1 сек), поддерживает WARP-прокси и динамический s_tt токен.
+    Кэширует s_tt токен на 15 минут, чтобы не делать лишний GET на каждый запрос.
     """
+    global _SSSTIK_TOKEN, _SSSTIK_TOKEN_TS
     clean_target = url.split("?")[0] if ("/photo/" in url or "/video/" in url) else url
-    post_data = {"id": clean_target, "locale": "en", "tt": "0"}
+    cached_tt = _SSSTIK_TOKEN if (_SSSTIK_TOKEN and (time.monotonic() - _SSSTIK_TOKEN_TS) < _SSSTIK_TOKEN_TTL) else "0"
+    post_data = {"id": clean_target, "locale": "en", "tt": cached_tt}
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
         "Hx-Request": "true",
@@ -70,7 +127,6 @@ async def _parse_ssstik(url: str, proxy: Optional[str] = None) -> Optional[Dict[
     try:
         session = await http_pool.get_http_session()
         if True:
-            # Если прямой запрос не удался или нужен динамический токен s_tt
             resp_text = None
             try:
                 async with session.post(
@@ -78,33 +134,38 @@ async def _parse_ssstik(url: str, proxy: Optional[str] = None) -> Optional[Dict[
                     data=post_data,
                     headers=headers,
                     proxy=proxy,
-                    timeout=aiohttp.ClientTimeout(total=3.5, sock_connect=2.0)
+                    timeout=aiohttp.ClientTimeout(total=3.0, sock_connect=1.8)
                 ) as resp:
                     if resp.status == 200:
                         resp_text = await resp.text()
             except Exception as pe:
-                logger.debug(f"SSSTik post tt=0 failed: {pe}")
+                logger.debug(f"SSSTik post tt={post_data['tt'][:4]} failed: {pe}")
 
-            # Если ничего не вернулось или ответ пустой — запрашиваем страницу для получения свежего токена s_tt
-            if not resp_text or "tikcdn.io" not in resp_text:
+            # Если ответ пустой или нет ссылок на скачивание — сбрасываем токен и запрашиваем свежий s_tt
+            if not resp_text or ("tikcdn.io" not in resp_text and "download" not in resp_text):
+                _SSSTIK_TOKEN = ""
+                _SSSTIK_TOKEN_TS = 0.0
                 try:
                     async with session.get(
                         "https://ssstik.io/en",
                         headers={"User-Agent": headers["User-Agent"]},
                         proxy=proxy,
-                        timeout=aiohttp.ClientTimeout(total=2.5, sock_connect=1.8)
+                        timeout=aiohttp.ClientTimeout(total=2.2, sock_connect=1.5)
                     ) as r_init:
                         if r_init.status == 200:
                             html_init = await r_init.text()
                             m_tt = re.search(r's_tt\s*=\s*[\'"]([^\'"]+)[\'"]', html_init)
                             if m_tt:
-                                post_data["tt"] = m_tt.group(1)
+                                fresh_tt = m_tt.group(1)
+                                _SSSTIK_TOKEN = fresh_tt
+                                _SSSTIK_TOKEN_TS = time.monotonic()
+                                post_data["tt"] = fresh_tt
                                 async with session.post(
                                     "https://ssstik.io/abc?url=dl",
                                     data=post_data,
                                     headers=headers,
                                     proxy=proxy,
-                                    timeout=aiohttp.ClientTimeout(total=3.5, sock_connect=2.0)
+                                    timeout=aiohttp.ClientTimeout(total=3.0, sock_connect=1.8)
                                 ) as r2:
                                     if r2.status == 200:
                                         resp_text = await r2.text()
@@ -138,6 +199,7 @@ async def _parse_ssstik(url: str, proxy: Optional[str] = None) -> Optional[Dict[
                     return {
                         "success": True,
                         "platform": "tiktok",
+                        "source": "ssstik",
                         "is_photo": True,
                         "is_video": False,
                         "is_album": len(raw_media_links) > 1,
@@ -157,6 +219,7 @@ async def _parse_ssstik(url: str, proxy: Optional[str] = None) -> Optional[Dict[
                     return {
                         "success": True,
                         "platform": "tiktok",
+                        "source": "ssstik",
                         "is_video": True,
                         "is_photo": False,
                         "video_url": raw_media_links[0],
@@ -185,7 +248,7 @@ async def _parse_tikmate(url: str, proxy: Optional[str] = None) -> Optional[Dict
             data={"url": url},
             headers={"User-Agent": DEFAULT_HEADERS["User-Agent"]},
             proxy=proxy,
-            timeout=aiohttp.ClientTimeout(total=3.0, sock_connect=2.0)
+            timeout=aiohttp.ClientTimeout(total=2.8, sock_connect=1.8)
         ) as resp:
             if resp.status == 200:
                 data = await resp.json()
@@ -196,6 +259,7 @@ async def _parse_tikmate(url: str, proxy: Optional[str] = None) -> Optional[Dict
                     return {
                         "success": True,
                         "platform": "tiktok",
+                        "source": "tikmate",
                         "is_video": True,
                         "video_url": dl_url,
                         "title": data.get("author_name") or "TikTok Video",
@@ -209,43 +273,151 @@ async def _parse_tikmate(url: str, proxy: Optional[str] = None) -> Optional[Dict
     return None
 
 
+async def _parse_tikwm(
+    url: str,
+    proxy: Optional[str] = None,
+    timeout_total: float = 2.0,
+) -> Optional[Dict[str, Any]]:
+    """Парсит TikTok через TikWM API (hd=0 для минимальной задержки, с адаптивным cooldown при сбое)."""
+    global _TIKWM_DIRECT_FAIL_UNTIL
+    endpoint = TIKWM_ENDPOINTS[0]
+    is_real_session = False
+    try:
+        session = await http_pool.get_http_session()
+        is_real_session = isinstance(session, aiohttp.ClientSession)
+        async with session.post(
+            endpoint,
+            data={"url": url, "hd": "0"},
+            headers=DEFAULT_HEADERS,
+            proxy=proxy,
+            timeout=aiohttp.ClientTimeout(total=timeout_total, sock_connect=1.4)
+        ) as resp:
+            if resp.status == 200:
+                data = await resp.json()
+                if data.get("code") == 0 and data.get("data"):
+                    d = data["data"]
+                    digg = d.get("digg_count", 0)
+                    comm = d.get("comment_count", 0)
+                    shares = d.get("share_count", 0)
+                    music_u = d.get("music")
+                    music_inf = d.get("music_info")
+                    if proxy is None and is_real_session:
+                        _TIKWM_DIRECT_FAIL_UNTIL = 0.0
+
+                    images = d.get("images") or []
+                    if images:
+                        return {
+                            "success": True,
+                            "platform": "tiktok",
+                            "source": "tikwm",
+                            "is_photo": True,
+                            "is_album": len(images) > 1,
+                            "photo_urls": images,
+                            "music": music_u,
+                            "music_info": music_inf,
+                            "title": d.get("title", "TikTok Фото") or "TikTok Фото",
+                            "author": d.get("author", {}).get("nickname", "TikTok"),
+                            "cover": d.get("cover", ""),
+                            "digg_count": digg,
+                            "comment_count": comm,
+                            "share_count": shares
+                        }
+
+                    video_url = d.get("play") or d.get("wmplay")
+                    if video_url:
+                        if video_url.startswith("/"):
+                            video_url = "https://www.tikwm.com" + video_url
+                        return {
+                            "success": True,
+                            "platform": "tiktok",
+                            "source": "tikwm",
+                            "is_video": True,
+                            "video_url": video_url,
+                            "title": d.get("title", "TikTok Video") or "TikTok Video",
+                            "author": d.get("author", {}).get("nickname", "TikTok"),
+                            "cover": d.get("cover", ""),
+                            "duration": int(d.get("duration") or 0),
+                            "width": int(d.get("width") or 0),
+                            "height": int(d.get("height") or 0),
+                            "size": int(d.get("size") or 0),
+                            "digg_count": digg,
+                            "comment_count": comm,
+                            "share_count": shares,
+                            "music": music_u,
+                            "music_info": music_inf
+                        }
+            if proxy is None and is_real_session:
+                _TIKWM_DIRECT_FAIL_UNTIL = time.monotonic() + _TIKWM_COOLDOWN_SEC
+    except Exception as e:
+        if proxy is None and is_real_session:
+            _TIKWM_DIRECT_FAIL_UNTIL = time.monotonic() + _TIKWM_COOLDOWN_SEC
+        logger.debug(f"TikTok endpoint {endpoint} error: {e}")
+    return None
+
+
 async def _resolve_tiktok_shortlink(url: str, proxy: Optional[str] = None) -> str:
     """
-    Разворачивает короткие ссылки vm.tiktok.com / vt.tiktok.com / /t/ в полный URL,
-    чтобы сразу определить /photo/ или /video/ и передать в парсеры канонический адрес.
+    Быстро разворачивает короткие ссылки vm.tiktok.com / vt.tiktok.com / /t/ по Location-заголовку
+    (без скачивания HTML-тела и без ожидания WARP). При таймауте возвращает исходную ссылку.
     """
     if not any(d in url for d in ("vm.tiktok.com", "vt.tiktok.com", "/t/")):
         return url
     try:
         headers = {
             "User-Agent": DEFAULT_HEADERS["User-Agent"],
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept": "*/*",
         }
-        attempts = [None]
-        if proxy and proxy not in attempts:
-            attempts.append(proxy)
-        for p in attempts:
-            try:
-                session = await http_pool.get_http_session()
-                async with session.get(
-                    url,
-                    allow_redirects=True,
-                    headers=headers,
-                    proxy=p,
-                    timeout=aiohttp.ClientTimeout(total=2.2, sock_connect=1.6)
-                ) as resp:
-                    target = str(resp.url)
-                    # ВАЖНО: Развернутый URL валиден только если он указывает на конкретный пост (@user/video/... или @user/photo/...)
-                    # Если TikTok перенаправил на главную страницу или логин (tiktok.com/ или tiktok.com/?_r=1) — НЕ используем его!
-                    if target and any(k in target for k in ("/video/", "/photo/", "/v/")):
-                        clean = target.split("?")[0]
-                        logger.info(f"🔗 Развернута короткая ссылка: {url} -> {clean}")
-                        return clean
-            except Exception:
-                continue
+        cur = url
+        session = await http_pool.get_http_session()
+        for _ in range(3):
+            async with session.get(
+                cur,
+                allow_redirects=False,
+                headers=headers,
+                proxy=None,
+                timeout=aiohttp.ClientTimeout(total=1.2, sock_connect=0.9)
+            ) as resp:
+                if resp.status not in (301, 302, 303, 307, 308):
+                    break
+                loc = (resp.headers.get("Location") or "").strip()
+                if not loc:
+                    break
+                next_url = urljoin(cur, loc)
+                if any(k in next_url for k in ("/video/", "/photo/", "/v/")):
+                    clean = next_url.split("?")[0]
+                    logger.info(f"🔗 Развернута короткая ссылка: {url} -> {clean}")
+                    return clean
+                cur = next_url
     except Exception as e:
-        logger.debug(f"Shortlink resolve error: {e}")
+        logger.debug(f"Shortlink resolve skipped: {e}")
     return url
+
+
+def _is_valid_parse_result(res: Optional[Dict[str, Any]]) -> bool:
+    return bool(res and (res.get("video_url") or res.get("photo_urls") or res.get("is_video")))
+
+
+async def _await_first_valid(pending: set) -> Optional[Dict[str, Any]]:
+    winner = None
+    try:
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                try:
+                    res = task.result()
+                except Exception:
+                    res = None
+                if _is_valid_parse_result(res):
+                    winner = res
+                    break
+            if winner is not None:
+                break
+    finally:
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+    return winner
 
 
 async def _race_tiktok_fallbacks(
@@ -260,7 +432,7 @@ async def _race_tiktok_fallbacks(
     if is_photo_post:
         try:
             res = await _parse_ssstik(target_url, proxy=proxy)
-            if res and (res.get("photo_urls") or res.get("video_url")):
+            if _is_valid_parse_result(res):
                 return res
         except Exception as e:
             logger.debug(f"SSSTik photo fallback error: {e}")
@@ -268,129 +440,72 @@ async def _race_tiktok_fallbacks(
 
     t_ss = asyncio.create_task(_parse_ssstik(target_url, proxy=proxy))
     t_tm = asyncio.create_task(_parse_tikmate(target_url, proxy=proxy))
-    pending = {t_ss, t_tm}
-    winner = None
-    try:
-        while pending:
-            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-            for task in done:
-                try:
-                    res = task.result()
-                except Exception:
-                    res = None
-                if res and (res.get("video_url") or res.get("photo_urls") or res.get("is_video")):
-                    winner = res
-                    break
-            if winner is not None:
-                break
-    finally:
-        for task in pending:
-            task.cancel()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
-    return winner
+    return await _await_first_valid({t_ss, t_tm})
 
 
 async def parse_tiktok(url: str, proxy: Optional[str] = None, warp_proxy_module = None) -> Optional[Dict[str, Any]]:
     """
-    Быстрый и надежный парсер TikTok через TikWM API, SSSTik и Tikmate.
-    Сначала всегда пробует прямое соединение (самое быстрое <0.5 сек), затем WARP-прокси.
+    Быстрый hedged-парсер TikTok:
+    - Если TikWM direct здоров: даёт ему фору 0.75с, иначе параллельно добирает SSSTik + Tikmate.
+    - Если TikWM direct на cooldown: сразу параллельно гонит SSSTik + Tikmate (+ TikWM через WARP, если поднят).
     """
-    # 0. Если это короткая ссылка — сначала быстро разворачиваем её в полный URL
     resolved_url = await _resolve_tiktok_shortlink(url, proxy=proxy)
-
-    # Очищаем трекинговые параметры (_r, u_code, sharer_language), которые ломают парсинг в облаке
     target_url = resolved_url.split("?")[0] if ("/photo/" in resolved_url or "/video/" in resolved_url) else resolved_url
-
-    # Формируем цепочку стратегий: прямой доступ ПЕРВЫМ (мгновенно), затем уже поднятый WARP / proxy (не ждём старта WARP)
-    strategies = [("direct", None)]
     existing_warp = warp_proxy_module.warp.proxy_url if (warp_proxy_module and hasattr(warp_proxy_module, "warp")) else None
-    if existing_warp:
-        strategies.append(("warp", existing_warp))
-    if proxy and ("proxy", proxy) not in strategies and ("warp", proxy) not in strategies:
-        strategies.append(("proxy", proxy))
-
     is_photo_post = "/photo/" in url or "/photo/" in target_url or "/photo/" in resolved_url
 
-    for strat_name, strat_proxy in strategies:
-        # 1. Пробуем TikWM (быстрый таймаут 2.5с, чтобы при сбое не задерживать переход на SSSTik)
-        urls_to_try = [target_url]
-        if target_url != url and ("/video/" not in target_url and "/photo/" not in target_url):
-            urls_to_try.append(url)
+    tikwm_on_cooldown = time.monotonic() < _TIKWM_DIRECT_FAIL_UNTIL
 
-        for u_candidate in urls_to_try:
-            for endpoint in TIKWM_ENDPOINTS[:1]:
-                try:
-                    session = await http_pool.get_http_session()
-                    async with session.post(
-                        endpoint,
-                        data={"url": u_candidate, "hd": "1"},
-                        headers=DEFAULT_HEADERS,
-                        proxy=strat_proxy,
-                        timeout=aiohttp.ClientTimeout(total=2.0, sock_connect=1.5)
-                    ) as resp:
-                        if resp.status == 200:
-                            data = await resp.json()
-                            if data.get("code") == 0 and data.get("data"):
-                                d = data["data"]
-                                digg = d.get("digg_count", 0)
-                                comm = d.get("comment_count", 0)
-                                shares = d.get("share_count", 0)
-                                music_u = d.get("music")
-                                music_inf = d.get("music_info")
+    # 1. Прямая стратегия (hedged race)
+    if not tikwm_on_cooldown:
+        t_tw = asyncio.create_task(_parse_tikwm(target_url, proxy=None, timeout_total=2.2))
+        done, pending = await asyncio.wait({t_tw}, timeout=0.75)
+        if t_tw in done:
+            try:
+                tw_res = t_tw.result()
+            except Exception:
+                tw_res = None
+            if _is_valid_parse_result(tw_res):
+                logger.info(f"✅ [TikTok] Получено через {tw_res.get('source', 'tikwm')} (direct)")
+                return tw_res
+            pending = set()
+        race_tasks = set(pending)
+        race_tasks.add(asyncio.create_task(_parse_ssstik(target_url, proxy=None)))
+        if not is_photo_post:
+            race_tasks.add(asyncio.create_task(_parse_tikmate(target_url, proxy=None)))
+        winner = await _await_first_valid(race_tasks)
+        if winner:
+            logger.info(f"✅ [TikTok] Получено через {winner.get('source', 'fallback')} (direct-race)")
+            return winner
+    else:
+        race_tasks = {asyncio.create_task(_parse_ssstik(target_url, proxy=None))}
+        if not is_photo_post:
+            race_tasks.add(asyncio.create_task(_parse_tikmate(target_url, proxy=None)))
+        if existing_warp:
+            race_tasks.add(asyncio.create_task(_parse_tikwm(target_url, proxy=existing_warp, timeout_total=2.2)))
+        winner = await _await_first_valid(race_tasks)
+        if winner:
+            logger.info(f"✅ [TikTok] Получено через {winner.get('source', 'fallback')} (cooldown-race)")
+            return winner
 
-                                images = d.get("images") or []
-                                if images:
-                                    logger.info(f"✅ [TikTok] Карусель ({len(images)} фото) получена через TikWM ({strat_name})")
-                                    return {
-                                        "success": True,
-                                        "platform": "tiktok",
-                                        "is_photo": True,
-                                        "is_album": len(images) > 1,
-                                        "photo_urls": images,
-                                        "music": music_u,
-                                        "music_info": music_inf,
-                                        "title": d.get("title", "TikTok Фото") or "TikTok Фото",
-                                        "author": d.get("author", {}).get("nickname", "TikTok"),
-                                        "cover": d.get("cover", ""),
-                                        "digg_count": digg,
-                                        "comment_count": comm,
-                                        "share_count": shares
-                                    }
+    # 2. Резервные прокси-стратегии (только уже поднятый WARP / proxy)
+    proxy_strategies = []
+    if existing_warp:
+        proxy_strategies.append(("warp", existing_warp))
+    if proxy and ("proxy", proxy) not in proxy_strategies and ("warp", proxy) not in proxy_strategies:
+        proxy_strategies.append(("proxy", proxy))
 
-                                video_url = d.get("play") or d.get("wmplay")
-                                if video_url:
-                                    if video_url.startswith("/"):
-                                        video_url = "https://www.tikwm.com" + video_url
-                                    logger.info(f"✅ [TikTok] Видео получено через TikWM ({strat_name})")
-                                    return {
-                                        "success": True,
-                                        "platform": "tiktok",
-                                        "is_video": True,
-                                        "video_url": video_url,
-                                        "title": d.get("title", "TikTok Video") or "TikTok Video",
-                                        "author": d.get("author", {}).get("nickname", "TikTok"),
-                                        "cover": d.get("cover", ""),
-                                        "duration": d.get("duration", 0),
-                                        "size": d.get("size", 0),
-                                        "digg_count": digg,
-                                        "comment_count": comm,
-                                        "share_count": shares,
-                                        "music": music_u,
-                                        "music_info": music_inf
-                                    }
-                except Exception as e:
-                    logger.debug(f"TikTok endpoint {endpoint} ({strat_name}) error: {e}")
-                    continue
-
-        # 2. Резервные парсеры SSSTik + Tikmate параллельно (первый ответ побеждает)
-        try:
-            raced = await _race_tiktok_fallbacks(target_url, proxy=strat_proxy, is_photo_post=is_photo_post)
-            if raced:
-                logger.info(f"✅ [TikTok] Получено через параллельный fallback ({strat_name})")
-                return raced
-        except Exception as e:
-            logger.debug(f"TikTok fallback race ({strat_name}) error: {e}")
+    for strat_name, strat_proxy in proxy_strategies:
+        p_tasks = {
+            asyncio.create_task(_parse_tikwm(target_url, proxy=strat_proxy, timeout_total=2.2)),
+            asyncio.create_task(_parse_ssstik(target_url, proxy=strat_proxy)),
+        }
+        if not is_photo_post:
+            p_tasks.add(asyncio.create_task(_parse_tikmate(target_url, proxy=strat_proxy)))
+        winner = await _await_first_valid(p_tasks)
+        if winner:
+            logger.info(f"✅ [TikTok] Получено через {winner.get('source', 'fallback')} ({strat_name}-race)")
+            return winner
 
     # 3. Финальный фоллбэк по исходной короткой/полной ссылке (если отличалась от target_url)
     if url != target_url:
@@ -504,26 +619,41 @@ async def download_tiktok(
     # TikTok работает напрямую; используем WARP только если он уже поднят (никогда не блокируемся на его запуске)
     proxy_url = warp_proxy_module.warp.proxy_url if (warp_proxy_module and hasattr(warp_proxy_module, "warp")) else None
 
+    t_p0 = time.monotonic()
     tikwm_data = await parse_tiktok(clean_url, proxy=proxy_url, warp_proxy_module=warp_proxy_module)
+    parse_ms = int((time.monotonic() - t_p0) * 1000)
     if not tikwm_data:
         # Резервный fallback на yt-dlp, если внешние API не ответили
+        t_d0 = time.monotonic()
         try:
             import downloader
             res = await asyncio.to_thread(downloader._download_ytdlp_sync, clean_url, output_prefix, 720, platform="tiktok", proxy_url=proxy_url)
             if res and res.get("file_path"):
+                dl_ms = int((time.monotonic() - t_d0) * 1000)
+                sz = os.path.getsize(res["file_path"]) if os.path.exists(res["file_path"]) else 0
                 res["platform"] = "tiktok"
+                res["source"] = "ytdlp"
+                _record_tiktok_diag(True, source="ytdlp", path="ytdlp_fallback", parse_ms=parse_ms, dl_ms=dl_ms, size_bytes=sz)
                 return res
         except Exception as yt_err:
             logger.warning(f"TikTok yt-dlp fallback error: {yt_err}")
+        _record_tiktok_diag(False, path="failed", parse_ms=parse_ms, error="tiktok_parse_failed")
         raise Exception("tiktok_parse_failed: не удалось извлечь данные ролика")
+
+    source = str(tikwm_data.get("source") or "api")
 
     # Сценарий 1: Обычное видео MP4
     if tikwm_data.get("video_url") or tikwm_data.get("is_video"):
         video_url = tikwm_data.get("video_url")
         dest_file = f"{output_prefix}.mp4"
-        filesize = tikwm_data.get("size", 0)
+        filesize = int(tikwm_data.get("size") or 0)
+        duration = int(tikwm_data.get("duration") or 0)
+        width = int(tikwm_data.get("width") or 0)
+        height = int(tikwm_data.get("height") or 0)
+        dl_ms = 0
 
         if download_locally:
+            t_d0 = time.monotonic()
             downloaded_ok = False
             last_dl_err = None
 
@@ -570,6 +700,7 @@ async def download_tiktok(
                                     await download_file_stream(alt_url, dest_file, proxy=proxy_url, progress_callback=progress_callback)
                                     if is_valid_mp4_file(dest_file, allow_audio=False):
                                         video_url = alt_url
+                                        source = str(alt_res.get("source") or p_name.lower())
                                         downloaded_ok = True
                                         logger.info(f"✅ [TikTok] Видео восстановлено через fallback {p_name}")
                                         break
@@ -601,7 +732,11 @@ async def download_tiktok(
                         proxy_url=proxy_url,
                     )
                     if yt_res and yt_res.get("file_path") and is_valid_mp4_file(yt_res["file_path"], allow_audio=False):
+                        dl_ms = int((time.monotonic() - t_d0) * 1000)
+                        sz = os.path.getsize(yt_res["file_path"]) if os.path.exists(yt_res["file_path"]) else 0
                         yt_res["platform"] = "tiktok"
+                        yt_res["source"] = "ytdlp"
+                        _record_tiktok_diag(True, source="ytdlp", path="ytdlp_stream_fallback", parse_ms=parse_ms, dl_ms=dl_ms, size_bytes=sz)
                         logger.info("✅ [TikTok] Видео восстановлено через yt-dlp fallback")
                         return yt_res
                 except Exception as yt_fb_err:
@@ -609,18 +744,34 @@ async def download_tiktok(
                     logger.debug(f"TikTok yt-dlp fallback failed: {yt_fb_err}")
 
             if not downloaded_ok:
-                raise last_dl_err or Exception("tiktok_stream_failed")
+                dl_ms = int((time.monotonic() - t_d0) * 1000)
+                err_obj = last_dl_err or Exception("tiktok_stream_failed")
+                _record_tiktok_diag(False, source=source, path="stream_failed", parse_ms=parse_ms, dl_ms=dl_ms, error=str(err_obj))
+                raise err_obj
 
+            dl_ms = int((time.monotonic() - t_d0) * 1000)
             filesize = os.path.getsize(dest_file) if os.path.exists(dest_file) else filesize
+            if duration <= 0 or width <= 0 or height <= 0:
+                mp4_meta = http_pool.extract_mp4_metadata(dest_file)
+                if duration <= 0 and mp4_meta.get("duration"):
+                    duration = mp4_meta["duration"]
+                if width <= 0 and mp4_meta.get("width"):
+                    width = mp4_meta["width"]
+                if height <= 0 and mp4_meta.get("height"):
+                    height = mp4_meta["height"]
 
+        _record_tiktok_diag(True, source=source, path="video", parse_ms=parse_ms, dl_ms=dl_ms, size_bytes=filesize)
         return {
             "file_path": dest_file if download_locally else None,
             "direct_url": video_url,
             "is_video": True,
             "is_photo": False,
+            "source": source,
             "title": tikwm_data.get("title", "TikTok"),
             "author": tikwm_data.get("author", "TikTok"),
-            "duration": tikwm_data.get("duration", 0),
+            "duration": duration,
+            "width": width,
+            "height": height,
             "platform": "tiktok",
             "cover": tikwm_data.get("cover", ""),
             "filesize": filesize,
@@ -693,7 +844,11 @@ async def download_tiktok(
                                 pass
 
             # Fast-Track: качаем сначала только 1-й слайд (около 1 сек) и сразу отдаём пользователю
+            t_d0 = time.monotonic()
             await _dl_slide(0, targets[0], notify_progress=True)
+            dl_ms = int((time.monotonic() - t_d0) * 1000)
+            sz0 = os.path.getsize(album_photos[0]) if (album_photos[0] and os.path.exists(album_photos[0])) else 0
+            _record_tiktok_diag(True, source=source, path="album", parse_ms=parse_ms, dl_ms=dl_ms, size_bytes=sz0)
 
             async def _bg_dl_remaining():
                 sem = asyncio.Semaphore(4)
@@ -724,7 +879,9 @@ async def download_tiktok(
 
         # Одиночный слайд
         dest_file = f"{output_prefix}.jpg"
+        t_d0 = time.monotonic()
         await download_file_stream(photo_urls[0], dest_file, proxy=proxy_url)
+        dl_ms = int((time.monotonic() - t_d0) * 1000)
         if progress_callback:
             try:
                 cb = progress_callback(1, 1, is_slide=True)
@@ -743,14 +900,21 @@ async def download_tiktok(
                 dest_file = mp4_file
             except Exception:
                 pass
+            sz = os.path.getsize(dest_file) if os.path.exists(dest_file) else 0
+            mp4_meta = http_pool.extract_mp4_metadata(dest_file)
+            _record_tiktok_diag(True, source=source, path="photo_as_video", parse_ms=parse_ms, dl_ms=dl_ms, size_bytes=sz)
             return {
                 "file_path": dest_file,
                 "is_video": True,
                 "is_photo": False,
+                "source": source,
+                "duration": mp4_meta.get("duration", 0),
+                "width": mp4_meta.get("width", 0),
+                "height": mp4_meta.get("height", 0),
                 "title": tikwm_data.get("title", "TikTok Video"),
                 "author": tikwm_data.get("author", "TikTok"),
                 "platform": "tiktok",
-                "filesize": os.path.getsize(dest_file) if os.path.exists(dest_file) else 0,
+                "filesize": sz,
                 "digg_count": digg_cnt,
                 "comment_count": comm_cnt,
                 "share_count": share_cnt,
@@ -759,14 +923,17 @@ async def download_tiktok(
                 "original_url": clean_url
             }
 
+        sz = os.path.getsize(dest_file) if os.path.exists(dest_file) else 0
+        _record_tiktok_diag(True, source=source, path="photo", parse_ms=parse_ms, dl_ms=dl_ms, size_bytes=sz)
         return {
             "file_path": dest_file,
             "is_photo": True,
             "is_video": False,
+            "source": source,
             "title": tikwm_data.get("title", "TikTok Фото"),
             "author": tikwm_data.get("author", "TikTok"),
             "platform": "tiktok",
-            "filesize": os.path.getsize(dest_file) if os.path.exists(dest_file) else 0,
+            "filesize": sz,
             "digg_count": digg_cnt,
             "comment_count": comm_cnt,
             "share_count": share_cnt,
@@ -775,4 +942,5 @@ async def download_tiktok(
             "original_url": clean_url
         }
 
+    _record_tiktok_diag(False, source=source, path="unsupported", parse_ms=parse_ms, error="tiktok_unsupported_content")
     raise Exception("tiktok_unsupported_content")

@@ -39,6 +39,9 @@ _MEDIA_CACHE_TTL = 1800.0
 _DL_TOKEN_MEM: Dict[Tuple[str, str], Tuple[str, Optional[str], float]] = {}
 _DL_TOKEN_MAX = 500
 _DL_TOKEN_TTL = 7200.0
+_BOT_SETTINGS_MEM: Dict[Tuple[str, str], Tuple[Optional[str], float]] = {}
+_BOT_SETTINGS_MAX = 100
+_BOT_SETTINGS_TTL = 300.0
 
 
 def _db_ns(db_path: str = None) -> str:
@@ -1523,10 +1526,23 @@ def get_recent_analytics_events(limit: int = 30, db_path: str = None) -> List[Di
 # ───────────────────────────────────────────────────────────────────────────
 
 def get_bot_setting(key: str, default: str = "", db_path: str = None) -> str:
+    cache_key = (_db_ns(db_path), str(key))
+    now = time.monotonic()
+    with _MEM_CACHE_LOCK:
+        entry = _BOT_SETTINGS_MEM.get(cache_key)
+        if entry is not None:
+            cached_val, ts = entry
+            if (now - ts) < _BOT_SETTINGS_TTL:
+                return cached_val if cached_val is not None else default
+            _BOT_SETTINGS_MEM.pop(cache_key, None)
     try:
         with get_db_connection(db_path) as conn:
             row = conn.execute("SELECT value FROM bot_settings WHERE key = ?", (key,)).fetchone()
-            return str(row[0]) if row and row[0] is not None else default
+            val = str(row[0]) if row and row[0] is not None else None
+        with _MEM_CACHE_LOCK:
+            _BOT_SETTINGS_MEM[cache_key] = (val, time.monotonic())
+            _mem_prune(_BOT_SETTINGS_MEM, _BOT_SETTINGS_MAX, _BOT_SETTINGS_TTL, time.monotonic())
+        return val if val is not None else default
     except Exception:
         return default
 
@@ -1540,6 +1556,10 @@ def set_bot_setting(key: str, value: str, db_path: str = None):
                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
             """, (key, value))
             conn.commit()
+        cache_key = (_db_ns(db_path), str(key))
+        with _MEM_CACHE_LOCK:
+            _BOT_SETTINGS_MEM[cache_key] = (str(value) if value is not None else None, time.monotonic())
+            _mem_prune(_BOT_SETTINGS_MEM, _BOT_SETTINGS_MAX, _BOT_SETTINGS_TTL, time.monotonic())
     except Exception as e:
         logger.error(f"Failed to set bot setting {key}: {e}")
 

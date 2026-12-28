@@ -13,6 +13,7 @@ import asyncio
 import logging
 
 import db
+import http_pool
 import telemetry
 from aiogram import Router, F, types
 from aiogram.enums import ChatAction
@@ -29,6 +30,7 @@ from downloader import (
 )
 from . import app as _app
 from .slideshow import make_slide_caption, build_slideshow_keyboard, preupload_slideshow_file_ids
+from .webapp_api import is_duo_invites_enabled
 
 logger = logging.getLogger(__name__)
 router = Router(name="downloads")
@@ -369,7 +371,7 @@ async def process_video_download(message: types.Message, url: str, received_ts: 
 
         telemetry.mark_download_start(f"pm:{target_platform}")
         dl_marked = True
-        progress_cb = a.create_progress_reporter(status_msg, c_info)
+        progress_cb = a.create_progress_reporter(status_msg, c_info, throttle_seconds=1.6)
         t_dl0 = time.monotonic()
         res = await download_video(clean_url, user_id, progress_callback=progress_cb)
         dl_ms = int((time.monotonic() - t_dl0) * 1000)
@@ -654,61 +656,102 @@ async def process_video_download(message: types.Message, url: str, received_ts: 
         vid_duration = int(res.get("duration") or 0) or None
         vid_width = int(res.get("width") or 0) or None
         vid_height = int(res.get("height") or 0) or None
+        if vid_duration is None or vid_width is None or vid_height is None:
+            mp4_meta = http_pool.extract_mp4_metadata(file_path)
+            if vid_duration is None and mp4_meta.get("duration"):
+                vid_duration = mp4_meta["duration"]
+            if vid_width is None and mp4_meta.get("width"):
+                vid_width = mp4_meta["width"]
+            if vid_height is None and mp4_meta.get("height"):
+                vid_height = mp4_meta["height"]
 
         sent = None
         use_plain_caption = False
         last_send_err = None
         t_up0 = time.monotonic()
-        for attempt in range(1, 3):
-            video_input = FSInputFile(file_path, chunk_size=512 * 1024)
+
+        direct_u = res.get("direct_url")
+        if a.can_try_telegram_direct_url(direct_u, res.get("platform") or target_platform, file_size):
             try:
-                if use_plain_caption:
-                    sent = await a.bot.send_video(
-                        chat_id=message.chat.id,
-                        video=video_input,
-                        caption=f"🎬 {title_raw[:100]}\n✨ Скачано через @duo_play_date_bot",
-                        reply_markup=None,
-                        duration=vid_duration,
-                        width=vid_width,
-                        height=vid_height,
-                        supports_streaming=True,
-                        request_timeout=upload_timeout,
-                    )
+                direct_sent = await a.bot.send_video(
+                    chat_id=message.chat.id,
+                    video=direct_u,
+                    caption=caption,
+                    reply_markup=None,
+                    parse_mode="HTML",
+                    duration=vid_duration,
+                    width=vid_width,
+                    height=vid_height,
+                    supports_streaming=True,
+                    request_timeout=12,
+                )
+                d_vid = getattr(direct_sent, "video", None)
+                d_sz = getattr(d_vid, "file_size", None) if d_vid else None
+                if d_vid and getattr(d_vid, "file_id", None) and (d_sz is None or d_sz >= 16384):
+                    sent = direct_sent
                 else:
-                    sent = await a.bot.send_video(
-                        chat_id=message.chat.id,
-                        video=video_input,
-                        caption=caption,
-                        reply_markup=None,
-                        parse_mode="HTML",
-                        duration=vid_duration,
-                        width=vid_width,
-                        height=vid_height,
-                        supports_streaming=True,
-                        request_timeout=upload_timeout,
-                    )
-                break
-            except Exception as send_err:
-                last_send_err = send_err
-                err_l = str(send_err).lower()
-                if hasattr(send_err, "retry_after"):
-                    wait_s = min(30.0, float(getattr(send_err, "retry_after")) + 0.5)
-                    logging.warning(f"Telegram RetryAfter on send_video ({wait_s}s), retrying...")
-                    await asyncio.sleep(wait_s)
-                    continue
-                if not use_plain_caption and ("can't parse entities" in err_l or "parse" in err_l):
-                    logging.warning(f"HTML caption send error: {send_err}, retrying with plain caption...")
-                    use_plain_caption = True
-                    continue
-                if attempt < 2:
-                    logging.warning(f"send_video attempt {attempt} failed ({send_err}), retrying once...")
-                    await a.safe_edit_status(
-                        status_msg,
-                        f"🎬 <b>Повторяю отправку видео ({file_size_mb} МБ)...</b>\n<code>[███████████░] 90%</code>",
-                    )
-                    await asyncio.sleep(1.0)
-                    continue
-                raise last_send_err
+                    if direct_sent and getattr(direct_sent, "message_id", None):
+                        try:
+                            await a.bot.delete_message(chat_id=message.chat.id, message_id=direct_sent.message_id)
+                        except Exception:
+                            pass
+                    a.mark_telegram_direct_url_failed(direct_u)
+            except Exception as direct_err:
+                if not hasattr(direct_err, "retry_after"):
+                    a.mark_telegram_direct_url_failed(direct_u)
+                logging.info(f"Direct URL send_video fallback to file ({direct_err})")
+
+        if sent is None:
+            for attempt in range(1, 3):
+                video_input = FSInputFile(file_path, chunk_size=512 * 1024)
+                try:
+                    if use_plain_caption:
+                        sent = await a.bot.send_video(
+                            chat_id=message.chat.id,
+                            video=video_input,
+                            caption=f"🎬 {title_raw[:100]}\n✨ Скачано через @duo_play_date_bot",
+                            reply_markup=None,
+                            duration=vid_duration,
+                            width=vid_width,
+                            height=vid_height,
+                            supports_streaming=True,
+                            request_timeout=upload_timeout,
+                        )
+                    else:
+                        sent = await a.bot.send_video(
+                            chat_id=message.chat.id,
+                            video=video_input,
+                            caption=caption,
+                            reply_markup=None,
+                            parse_mode="HTML",
+                            duration=vid_duration,
+                            width=vid_width,
+                            height=vid_height,
+                            supports_streaming=True,
+                            request_timeout=upload_timeout,
+                        )
+                    break
+                except Exception as send_err:
+                    last_send_err = send_err
+                    err_l = str(send_err).lower()
+                    if hasattr(send_err, "retry_after"):
+                        wait_s = min(30.0, float(getattr(send_err, "retry_after")) + 0.5)
+                        logging.warning(f"Telegram RetryAfter on send_video ({wait_s}s), retrying...")
+                        await asyncio.sleep(wait_s)
+                        continue
+                    if not use_plain_caption and ("can't parse entities" in err_l or "parse" in err_l):
+                        logging.warning(f"HTML caption send error: {send_err}, retrying with plain caption...")
+                        use_plain_caption = True
+                        continue
+                    if attempt < 2:
+                        logging.warning(f"send_video attempt {attempt} failed ({send_err}), retrying once...")
+                        await a.safe_edit_status(
+                            status_msg,
+                            f"🎬 <b>Повторяю отправку видео ({file_size_mb} МБ)...</b>\n<code>[███████████░] 90%</code>",
+                        )
+                        await asyncio.sleep(1.0)
+                        continue
+                    raise last_send_err
 
         upload_ms = int((time.monotonic() - t_up0) * 1000)
         if video_edit_task and not video_edit_task.done():
@@ -875,13 +918,21 @@ async def handle_text_messages(message: types.Message):
         return
 
     _user_last_welcome_ts[user_id] = now
-    keyboard = InlineKeyboardMarkup(
-        inline_keyboard=[[InlineKeyboardButton(text="🎮 Открыть лобби DUO ✨", web_app=WebAppInfo(url=a.get_app_url()))]]
-    )
-    await message.answer(
-        "👾 **Я умею две вещи:**\n\n"
-        "1. 📥 **Скачивать видео без водяных знаков и рекламы** — просто отправь мне ссылку на **TikTok, YouTube Shorts или Instagram Reels**!\n\n"
-        "2. 🎮 **Организовывать совместные игры в DUO** — открой лобби по кнопке ниже и пригласи напарника в пару кликов!",
-        reply_markup=keyboard,
-        parse_mode="Markdown",
-    )
+    if is_duo_invites_enabled():
+        keyboard = InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="🎮 Открыть лобби DUO ✨", web_app=WebAppInfo(url=a.get_app_url()))]]
+        )
+        await message.answer(
+            "👾 **Я умею две вещи:**\n\n"
+            "1. 📥 **Скачивать видео без водяных знаков и рекламы** — просто отправь мне ссылку на **TikTok, YouTube Shorts или Instagram Reels**!\n\n"
+            "2. 🎮 **Организовывать совместные игры в DUO** — открой лобби по кнопке ниже и пригласи напарника в пару кликов!",
+            reply_markup=keyboard,
+            parse_mode="Markdown",
+        )
+    else:
+        await message.answer(
+            "📥 **Я быстрый загрузчик медиа без водяных знаков и рекламы!**\n\n"
+            "Просто отправь мне ссылку на **TikTok, Instagram Reels/Фото, YouTube Shorts, Spotify или SoundCloud** — и я сразу пришлю чистый файл.\n"
+            "Для поиска треков по названию напиши: `/music <название>`",
+            parse_mode="Markdown",
+        )

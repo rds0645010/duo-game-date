@@ -232,6 +232,10 @@ def save_cached_video(url: str, file_id: str, title: str, platform: str, author:
     save_cached_media(url, file_id, "video", title, platform, author)
 
 
+_FALLBACK_CHAT_CACHE = {"db_path": None, "val": None, "ts": 0.0}
+_FALLBACK_CHAT_TTL = 300.0
+
+
 def get_fallback_upload_chat():
     if ADMIN_IDS:
         for aid in ADMIN_IDS:
@@ -239,8 +243,18 @@ def get_fallback_upload_chat():
                 return int(aid)
             except Exception:
                 pass
+    now = time.monotonic()
+    if (
+        _FALLBACK_CHAT_CACHE["db_path"] == DB_PATH
+        and (now - _FALLBACK_CHAT_CACHE["ts"]) < _FALLBACK_CHAT_TTL
+    ):
+        return _FALLBACK_CHAT_CACHE["val"]
     uid = db.get_any_known_user_id(db_path=DB_PATH)
-    return int(uid) if uid else None
+    val = int(uid) if uid else None
+    _FALLBACK_CHAT_CACHE["db_path"] = DB_PATH
+    _FALLBACK_CHAT_CACHE["val"] = val
+    _FALLBACK_CHAT_CACHE["ts"] = now
+    return val
 
 
 def save_user(user_id: int, username: str, first_name: str, photo_url: str = None, gender: str = None):
@@ -284,6 +298,8 @@ STORAGE_CHANNEL_ID = os.getenv("STORAGE_CHANNEL_ID", "").strip()
 init_db()
 
 bot_session = AiohttpSession(timeout=180.0)
+bot_session._connector_init["keepalive_timeout"] = 75
+bot_session._connector_init["enable_cleanup_closed"] = True
 bot = Bot(token=BOT_TOKEN, session=bot_session) if (BOT_TOKEN and BOT_TOKEN != "YOUR_BOT_TOKEN_HERE") else None
 dp = Dispatcher()
 
@@ -356,6 +372,34 @@ async def _delayed_delete_message(chat_id: int, message_id: int, delay_seconds: 
     await _delete_message_reliably(chat_id, message_id, delay_seconds=delay_seconds)
 
 
+_TG_DIRECT_URL_COOLDOWN: dict = {}
+_TG_DIRECT_URL_COOLDOWN_SEC = 600.0
+
+
+def can_try_telegram_direct_url(direct_url: Optional[str], platform: str, file_size: int) -> bool:
+    """Разрешает быструю загрузку видео по URL силами Telegram только для безопасных CDN TikTok (<= 18 МБ)."""
+    if (platform or "").strip().lower() != "tiktok":
+        return False
+    if not direct_url or not str(direct_url).startswith("https://"):
+        return False
+    if not (16 * 1024 < int(file_size or 0) <= 18 * 1024 * 1024):
+        return False
+    from urllib.parse import urlparse
+    host = (urlparse(str(direct_url)).hostname or "").lower()
+    if not host or "tikcdn.io" in host or "ssstik" in host:
+        return False
+    return time.monotonic() >= float(_TG_DIRECT_URL_COOLDOWN.get(host, 0.0))
+
+
+def mark_telegram_direct_url_failed(direct_url: Optional[str]) -> None:
+    if not direct_url:
+        return
+    from urllib.parse import urlparse
+    host = (urlparse(str(direct_url)).hostname or "").lower()
+    if host:
+        _TG_DIRECT_URL_COOLDOWN[host] = time.monotonic() + _TG_DIRECT_URL_COOLDOWN_SEC
+
+
 async def upload_media_to_telegram(
     file_path: str,
     is_photo: bool = False,
@@ -366,6 +410,9 @@ async def upload_media_to_telegram(
     performer: str = "",
     duration: int = 0,
     force_ephemeral: bool = False,
+    width: int = 0,
+    height: int = 0,
+    direct_url: Optional[str] = None,
 ):
     """Загружает файл в Telegram для получения постоянного CDN file_id."""
     if not file_path or not os.path.exists(file_path):
@@ -416,6 +463,21 @@ async def upload_media_to_telegram(
         f_sz = 0
     up_timeout = 60 if f_sz <= 15 * 1024 * 1024 else 120
 
+    v_dur = int(duration or 0)
+    v_w = int(width or 0)
+    v_h = int(height or 0)
+    if (not is_audio) and (not is_photo) and (v_dur <= 0 or v_w <= 0 or v_h <= 0):
+        mp4_meta = http_pool.extract_mp4_metadata(file_path)
+        if v_dur <= 0 and mp4_meta.get("duration"):
+            v_dur = mp4_meta["duration"]
+        if v_w <= 0 and mp4_meta.get("width"):
+            v_w = mp4_meta["width"]
+        if v_h <= 0 and mp4_meta.get("height"):
+            v_h = mp4_meta["height"]
+    opt_dur = v_dur or None
+    opt_w = v_w or None
+    opt_h = v_h or None
+
     for chat_id, keep_message in candidates:
         try:
             use_caption = caption_text if (keep_message and chat_id == target_user_id and should_save_in_pm) else None
@@ -449,15 +511,46 @@ async def upload_media_to_telegram(
                 if sent and sent.photo:
                     f_id = sent.photo[-1].file_id
             else:
-                sent = await bot.send_video(
-                    chat_id=chat_id,
-                    video=FSInputFile(file_path, chunk_size=512 * 1024),
-                    caption=use_caption,
-                    parse_mode=parse_mode,
-                    supports_streaming=True,
-                    disable_notification=True,
-                    request_timeout=up_timeout,
-                )
+                if can_try_telegram_direct_url(direct_url, (platform or "").lower(), f_sz):
+                    try:
+                        direct_sent = await bot.send_video(
+                            chat_id=chat_id,
+                            video=direct_url,
+                            caption=use_caption,
+                            parse_mode=parse_mode,
+                            duration=opt_dur,
+                            width=opt_w,
+                            height=opt_h,
+                            supports_streaming=True,
+                            disable_notification=True,
+                            request_timeout=12,
+                        )
+                        d_vid = getattr(direct_sent, "video", None)
+                        d_sz = getattr(d_vid, "file_size", None) if d_vid else None
+                        if d_vid and getattr(d_vid, "file_id", None) and (d_sz is None or d_sz >= 16384):
+                            sent = direct_sent
+                        else:
+                            if direct_sent and getattr(direct_sent, "message_id", None) and chat_id > 0:
+                                await _delete_message_reliably(chat_id, direct_sent.message_id, max_attempts=2)
+                            mark_telegram_direct_url_failed(direct_url)
+                    except Exception as direct_err:
+                        if not hasattr(direct_err, "retry_after"):
+                            mark_telegram_direct_url_failed(direct_url)
+                        logging.info(f"Direct URL upload fallback to file ({direct_err})")
+
+                if sent is None:
+                    sent = await bot.send_video(
+                        chat_id=chat_id,
+                        video=FSInputFile(file_path, chunk_size=512 * 1024),
+                        caption=use_caption,
+                        parse_mode=parse_mode,
+                        duration=opt_dur,
+                        width=opt_w,
+                        height=opt_h,
+                        supports_streaming=True,
+                        disable_notification=True,
+                        request_timeout=up_timeout,
+                    )
                 if sent and sent.video:
                     f_id = sent.video.file_id
 
@@ -929,6 +1022,11 @@ async def main():
                     types.BotCommand(command="music", description="Поиск и скачивание треков (Spotify/MP3)"),
                     types.BotCommand(command="settings", description="Настройки подписи медиа"),
                 ])
+                if not routers.webapp_api.is_duo_invites_enabled():
+                    try:
+                        await bot.set_chat_menu_button(menu_button=types.MenuButtonDefault())
+                    except Exception as mb_err:
+                        logging.debug(f"set_chat_menu_button default notice: {mb_err}")
             except Exception as cmd_err:
                 logging.debug(f"set_my_commands notice: {cmd_err}")
 

@@ -12,13 +12,14 @@ import logging
 from aiohttp import web
 from aiogram import Router, F, types
 from aiogram.filters import CommandStart, CommandObject, Command
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo, MenuButtonWebApp
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo, MenuButtonWebApp, MenuButtonDefault
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 
 import warp_proxy
 import pot_provider
 import youtube_service
 import instagram_service
+import tiktok_service
 from downloader import detect_platform, download_video, get_cookies_diagnostics, FFMPEG_PATH, DOWNLOAD_DIR
 from . import app as _app
 from .admin import verify_telegram_init_data
@@ -150,14 +151,22 @@ async def cmd_start(message: types.Message, command: CommandObject = None):
         kb_rows.append([InlineKeyboardButton(text="📊 Панель админа", callback_data="adm:home")])
     keyboard = InlineKeyboardMarkup(inline_keyboard=kb_rows)
 
-    if is_duo_invites_enabled():
-        try:
-            await a.bot.set_chat_menu_button(
-                chat_id=message.chat.id,
-                menu_button=MenuButtonWebApp(text="🎮 DUO", web_app=WebAppInfo(url=app_link)),
-            )
-        except Exception as e:
-            logging.warning(f"Menu button warning: {e}")
+    if a.bot and hasattr(a.bot, "set_chat_menu_button"):
+        if is_duo_invites_enabled():
+            try:
+                await a.bot.set_chat_menu_button(
+                    chat_id=message.chat.id,
+                    menu_button=MenuButtonWebApp(text="🎮 DUO", web_app=WebAppInfo(url=app_link)),
+                )
+            except Exception as e:
+                logging.warning(f"Menu button warning: {e}")
+        else:
+            async def _reset_menu_btn(cid: int):
+                try:
+                    await a.bot.set_chat_menu_button(chat_id=cid, menu_button=MenuButtonDefault())
+                except Exception as e:
+                    logging.debug(f"Menu button reset notice: {e}")
+            a.track_background_task(_reset_menu_btn(message.chat.id))
 
     await message.answer(welcome_text, reply_markup=keyboard, parse_mode="Markdown")
 
@@ -471,6 +480,7 @@ async def handle_api_warp(request):
     data["youtube"] = youtube_service.get_last_diagnostic()
     data["youtube_cookies"] = get_cookies_diagnostics("youtube")
     data["instagram"] = instagram_service.get_last_diagnostic()
+    data["tiktok"] = tiktok_service.get_last_diagnostic()
     return web.json_response(data)
 
 
