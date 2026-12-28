@@ -133,6 +133,11 @@ def render_admin_overview_text(days: int = 1, notice: str = "") -> str:
         plat_lines.append(f"{_PLAT_ICONS.get(k, k)}: <b>{v}</b>")
     plat_str = " • ".join(plat_lines) if plat_lines else "пока нет данных"
 
+    speed_parts = []
+    for k, ms in list((summary.get("avg_ms_by_platform") or {}).items())[:4]:
+        speed_parts.append(f"{_PLAT_ICONS.get(k, k)} <b>{float(ms) / 1000.0:.1f}с</b>")
+    speed_line = f"\n• Средняя скорость: {' • '.join(speed_parts)}" if speed_parts else ""
+
     header = f"<i>{html.escape(notice)}</i>\n\n" if notice else ""
     db_warn = ""
     if st_db.get("fallback_error"):
@@ -154,7 +159,7 @@ def render_admin_overview_text(days: int = 1, notice: str = "") -> str:
         f"• Пользователей: <b>{summary['active_users']}</b> (всего в БД: <b>{summary['total_users_ever']}</b>)\n"
         f"• Загрузок OK: <b>{summary['downloads_ok']}</b> • Из кэша: <b>{summary['cache_hits']}</b> ({summary['cache_hit_pct']:.0f}%)\n"
         f"• Ошибок: <b>{summary['errors']}</b> • Трафик: <b>{summary['total_mb']:.1f} МБ</b>\n"
-        f"• Платформы: {plat_str}"
+        f"• Платформы: {plat_str}{speed_line}"
     )
 
 

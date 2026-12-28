@@ -270,6 +270,7 @@ async def download_youtube(
         use_cookies: bool = False,
         extractor_args=None,
         audio_only: bool = False,
+        smart_select: bool = False,
     ):
         call_kwargs: Dict[str, Any] = {
             "extractor_args": extractor_args,
@@ -282,19 +283,29 @@ async def download_youtube(
         }
         if is_real_downloader:
             call_kwargs["socket_timeout"] = 12
-        res = await asyncio.to_thread(
-            ytdlp_sync_func,
-            clean_url,
-            output_prefix,
-            height,
-            **call_kwargs,
-        )
+            if smart_select:
+                call_kwargs["smart_select"] = True
+        try:
+            res = await asyncio.to_thread(
+                ytdlp_sync_func,
+                clean_url,
+                output_prefix,
+                height,
+                **call_kwargs,
+            )
+        finally:
+            if is_real_downloader:
+                try:
+                    import telemetry as _tel_mod
+                    _tel_mod.reclaim_memory("youtube_step")
+                except Exception:
+                    pass
         if not res or not res.get("file_path"):
             return None, Exception("empty download result"), False
         size = res.get("filesize") or 0
         if size > 50 * 1024 * 1024:
             logger.warning(
-                f"[YouTube] {strategy_name} {height}p (cookies={use_cookies}, audio={audio_only}): "
+                f"[YouTube] {strategy_name} {height}p (cookies={use_cookies}, audio={audio_only or res.get('is_audio')}): "
                 f"файл {size / 1048576:.1f} МБ > 50 МБ, пробую качество ниже"
             )
             try:
@@ -304,7 +315,7 @@ async def download_youtube(
                 pass
             return None, None, True
         res["platform"] = "youtube"
-        if audio_only:
+        if audio_only or res.get("is_audio"):
             res["is_audio"] = True
             logger.info(
                 f"✅ [YouTube] Скачана аудиодорожка через {strategy_name} (cookies={use_cookies}, {size / 1048576:.1f} МБ)"
@@ -336,8 +347,17 @@ async def download_youtube(
             )
         )
 
+    has_valid_auth_cookies = False
+    if is_real_downloader:
+        try:
+            import downloader as _dl_chk_auth
+            _cd0 = _dl_chk_auth.get_cookies_diagnostics("youtube") if hasattr(_dl_chk_auth, "get_cookies_diagnostics") else {}
+            has_valid_auth_cookies = bool(_cd0.get("auth_cookies_present") and not _cd0.get("expired_auth_count"))
+        except Exception:
+            has_valid_auth_cookies = False
+
     # 0. Sticky-режим: если в последние 30 минут конкретная связка (например warp+cookies)
-    # уже успешно качала YouTube, пробуем её первой, чтобы не тратить 15-25 сек на повторный перебор.
+    # уже успешно качала YouTube, пробуем её первой за 1 проход (smart_select).
     if is_real_downloader:
         sticky = _get_sticky_mode()
         if sticky:
@@ -357,209 +377,212 @@ async def download_youtube(
                     except Exception:
                         can_run = False
                 if can_run:
-                    for height in heights:
-                        try:
-                            res, err_obj, too_big = await _attempt_download(
-                                height,
-                                st_strat,
-                                st_proxy,
-                                use_cookies=st_cookies,
-                                extractor_args=sticky.get("extractor_args"),
-                                audio_only=False,
-                            )
-                            if too_big:
-                                size_error = True
-                                continue
-                            if res:
-                                _record_diag(
-                                    True,
-                                    strategy=st_strat,
-                                    client=sticky.get("client"),
-                                    cookies=st_cookies,
-                                    height=height,
-                                    sticky=True,
-                                    attempts=attempts_log,
-                                )
-                                return res
-                            break
-                        except Exception as st_err:
-                            if "file_too_large" in str(st_err).lower():
-                                size_error = True
-                                continue
-                            if _is_permanent_error(st_err):
-                                last_error = st_err
-                                is_unavailable_permanently = True
-                            else:
-                                attempts_log.append(
-                                    f"sticky/{st_strat}/{sticky.get('client')}: {sanitize_yt_error(st_err, 80)}"
-                                )
-                                reset_sticky_strategy()
-                            break
-        elif strategies:
-            # 0b. Холодный старт после деплоя/перезапуска: если в БД уже есть валидные auth-куки,
-            # сразу пробуем warp/первую стратегию + cookies + POT, не теряя 15-20с на анонимный перебор.
-            try:
-                import downloader as _dl_fast
-                cd = _dl_fast.get_cookies_diagnostics("youtube") if hasattr(_dl_fast, "get_cookies_diagnostics") else {}
-                if cd.get("auth_cookies_present") and not cd.get("expired_auth_count"):
-                    import pot_provider as _pot_fast
-                    pot_ok = False
                     try:
-                        pot_ok = await _pot_fast.pot.ensure_ready()
-                    except Exception:
-                        pot_ok = False
-                    fc_name, fc_proxy = strategies[0]
-                    for height in heights:
-                        try:
-                            res, err_obj, too_big = await _attempt_download(
-                                height,
-                                fc_name,
-                                fc_proxy,
-                                use_cookies=True,
-                                extractor_args=None,
-                                audio_only=False,
+                        res, err_obj, too_big = await _attempt_download(
+                            1280,
+                            st_strat,
+                            st_proxy,
+                            use_cookies=st_cookies,
+                            extractor_args=sticky.get("extractor_args"),
+                            audio_only=False,
+                            smart_select=True,
+                        )
+                        if too_big:
+                            size_error = True
+                        elif res:
+                            _record_diag(
+                                True,
+                                strategy=st_strat,
+                                client=sticky.get("client"),
+                                cookies=st_cookies,
+                                height=360 if res.get("is_audio") else int(res.get("height") or 1280),
+                                audio_only=bool(res.get("is_audio")),
+                                sticky=True,
+                                smart_select=True,
+                                attempts=attempts_log,
                             )
-                            if too_big:
-                                size_error = True
-                                continue
-                            if res:
-                                _remember_working_mode(fc_name, "default", True, None)
-                                _record_diag(
-                                    True,
-                                    strategy=fc_name,
-                                    client="default",
-                                    cookies=True,
-                                    pot_ready=pot_ok,
-                                    height=height,
-                                    fast_cookie_start=True,
-                                    attempts=attempts_log,
-                                )
-                                return res
-                            break
-                        except Exception as fc_err:
-                            if "file_too_large" in str(fc_err).lower():
-                                size_error = True
-                                continue
-                            if _is_permanent_error(fc_err):
-                                last_error = fc_err
-                                is_unavailable_permanently = True
-                            else:
-                                attempts_log.append(
-                                    f"fast_cookie/{fc_name}: {sanitize_yt_error(fc_err, 80)}"
-                                )
-                            break
+                            return res
+                    except Exception as st_err:
+                        if "file_too_large" in str(st_err).lower():
+                            size_error = True
+                        elif "live_stream" in str(st_err).lower():
+                            last_error = st_err
+                            is_unavailable_permanently = True
+                        elif _is_permanent_error(st_err):
+                            last_error = st_err
+                            is_unavailable_permanently = True
+                        else:
+                            attempts_log.append(
+                                f"sticky/{st_strat}/{sticky.get('client')}: {sanitize_yt_error(st_err, 80)}"
+                            )
+                            reset_sticky_strategy()
+        elif strategies and has_valid_auth_cookies:
+            # 0b. Холодный старт после деплоя/перезапуска: если в БД уже есть валидные auth-куки,
+            # сразу пробуем warp/первую стратегию + cookies + POT за 1 проход (smart_select).
+            try:
+                import pot_provider as _pot_fast
+                pot_ok = False
+                try:
+                    pot_ok = await _pot_fast.pot.ensure_ready()
+                except Exception:
+                    pot_ok = False
+                fc_name, fc_proxy = strategies[0]
+                try:
+                    res, err_obj, too_big = await _attempt_download(
+                        1280,
+                        fc_name,
+                        fc_proxy,
+                        use_cookies=True,
+                        extractor_args=None,
+                        audio_only=False,
+                        smart_select=True,
+                    )
+                    if too_big:
+                        size_error = True
+                    elif res:
+                        _remember_working_mode(fc_name, "default", True, None)
+                        _record_diag(
+                            True,
+                            strategy=fc_name,
+                            client="default",
+                            cookies=True,
+                            pot_ready=pot_ok,
+                            height=360 if res.get("is_audio") else int(res.get("height") or 1280),
+                            audio_only=bool(res.get("is_audio")),
+                            fast_cookie_start=True,
+                            smart_select=True,
+                            attempts=attempts_log,
+                        )
+                        return res
+                except Exception as fc_err:
+                    if "file_too_large" in str(fc_err).lower():
+                        size_error = True
+                    elif "live_stream" in str(fc_err).lower() or _is_permanent_error(fc_err):
+                        last_error = fc_err
+                        is_unavailable_permanently = True
+                    else:
+                        attempts_log.append(
+                            f"fast_cookie/{fc_name}: {sanitize_yt_error(fc_err, 80)}"
+                        )
             except Exception as fc_outer:
                 logger.debug(f"[YouTube] fast cookie start skipped: {fc_outer}")
 
-    for strategy_name, strategy_proxy in list(strategies):
-        if strategy_name == "warp" and warp_dead:
-            continue
-        for client_name, ex_args in anon_client_profiles:
+    if not size_error and not is_unavailable_permanently:
+        for strategy_name, strategy_proxy in list(strategies):
             if strategy_name == "warp" and warp_dead:
-                break
-            if is_unavailable_permanently:
-                break
-            for height in heights:
-                key = (strategy_name, client_name, height)
-                if key in attempted:
-                    continue
-                attempted.add(key)
-                try:
-                    res, err_obj, too_big = await _attempt_download(
-                        height, strategy_name, strategy_proxy,
-                        use_cookies=False, extractor_args=ex_args, audio_only=False,
-                    )
-                except Exception as e:
-                    if "file_too_large" in str(e).lower():
-                        size_error = True
+                continue
+            for client_name, ex_args in anon_client_profiles:
+                if strategy_name == "warp" and warp_dead:
+                    break
+                if is_unavailable_permanently or size_error:
+                    break
+                for height in heights:
+                    key = (strategy_name, client_name, height)
+                    if key in attempted:
                         continue
-                    if _is_permanent_error(e):
+                    attempted.add(key)
+                    try:
+                        res, err_obj, too_big = await _attempt_download(
+                            height, strategy_name, strategy_proxy,
+                            use_cookies=False, extractor_args=ex_args, audio_only=False,
+                        )
+                    except Exception as e:
+                        if "file_too_large" in str(e).lower():
+                            size_error = True
+                            continue
+                        if _is_permanent_error(e):
+                            last_error = e
+                            is_unavailable_permanently = True
+                            attempts_log.append(f"{strategy_name}/{client_name}: {sanitize_yt_error(e, 90)}")
+                            break
                         last_error = e
-                        is_unavailable_permanently = True
+                        logger.warning(
+                            f"[YouTube] {strategy_name}/{client_name} {height}p failed for {clean_url}: {e}"
+                        )
+                        # Если у нас уже есть валидные auth-куки, не перекручиваем WARP IPv6->IPv4 ради анонимной попытки
+                        if (
+                            strategy_name == "warp"
+                            and _is_warp_retryable(e)
+                            and not warp_refreshed
+                            and not has_valid_auth_cookies
+                        ):
+                            new_proxy = await _try_refresh_warp()
+                            if new_proxy:
+                                strategy_proxy = new_proxy
+                                strategies = [
+                                    ("warp", new_proxy) if sn == "warp" else (sn, sp)
+                                    for sn, sp in strategies
+                                ]
+                                try:
+                                    res, err_obj, too_big = await _attempt_download(
+                                        height, "warp", new_proxy,
+                                        use_cookies=False, extractor_args=ex_args, audio_only=False,
+                                    )
+                                    if too_big:
+                                        size_error = True
+                                        continue
+                                    if err_obj:
+                                        last_error = err_obj
+                                        attempts_log.append(
+                                            f"warp-retry/{client_name}: {sanitize_yt_error(err_obj, 90)}"
+                                        )
+                                        break
+                                    if res:
+                                        if is_real_downloader:
+                                            _remember_working_mode("warp", client_name, False, ex_args)
+                                        _record_diag(
+                                            True,
+                                            strategy="warp",
+                                            client=client_name,
+                                            cookies=False,
+                                            height=height,
+                                            attempts=attempts_log,
+                                        )
+                                        return res
+                                except Exception as re_e:
+                                    if "file_too_large" in str(re_e).lower():
+                                        size_error = True
+                                        continue
+                                    last_error = re_e
+                                    attempts_log.append(
+                                        f"warp-retry/{client_name}: {sanitize_yt_error(re_e, 90)}"
+                                    )
+                                    logger.warning(
+                                        f"[YouTube] warp retry {client_name} {height}p failed for {clean_url}: {re_e}"
+                                    )
+                                    if _is_permanent_error(re_e):
+                                        is_unavailable_permanently = True
+                                    break
+                            else:
+                                warp_dead = True
+                                strategies = [(sn, sp) for sn, sp in strategies if sn != "warp"]
+                                attempts_log.append(
+                                    f"warp/{client_name}: refresh_failed ({sanitize_yt_error(e, 70)})"
+                                )
+                                break
                         attempts_log.append(f"{strategy_name}/{client_name}: {sanitize_yt_error(e, 90)}")
                         break
-                    last_error = e
-                    logger.warning(
-                        f"[YouTube] {strategy_name}/{client_name} {height}p failed for {clean_url}: {e}"
-                    )
-                    if strategy_name == "warp" and _is_warp_retryable(e) and not warp_refreshed:
-                        new_proxy = await _try_refresh_warp()
-                        if new_proxy:
-                            strategy_proxy = new_proxy
-                            strategies = [
-                                ("warp", new_proxy) if sn == "warp" else (sn, sp)
-                                for sn, sp in strategies
-                            ]
-                            try:
-                                res, err_obj, too_big = await _attempt_download(
-                                    height, "warp", new_proxy,
-                                    use_cookies=False, extractor_args=ex_args, audio_only=False,
-                                )
-                                if too_big:
-                                    size_error = True
-                                    continue
-                                if err_obj:
-                                    last_error = err_obj
-                                    attempts_log.append(
-                                        f"warp-retry/{client_name}: {sanitize_yt_error(err_obj, 90)}"
-                                    )
-                                    break
-                                if res:
-                                    if is_real_downloader:
-                                        _remember_working_mode("warp", client_name, False, ex_args)
-                                    _record_diag(
-                                        True,
-                                        strategy="warp",
-                                        client=client_name,
-                                        cookies=False,
-                                        height=height,
-                                        attempts=attempts_log,
-                                    )
-                                    return res
-                            except Exception as re_e:
-                                if "file_too_large" in str(re_e).lower():
-                                    size_error = True
-                                    continue
-                                last_error = re_e
-                                attempts_log.append(
-                                    f"warp-retry/{client_name}: {sanitize_yt_error(re_e, 90)}"
-                                )
-                                logger.warning(
-                                    f"[YouTube] warp retry {client_name} {height}p failed for {clean_url}: {re_e}"
-                                )
-                                if _is_permanent_error(re_e):
-                                    is_unavailable_permanently = True
-                                break
-                        else:
-                            warp_dead = True
-                            strategies = [(sn, sp) for sn, sp in strategies if sn != "warp"]
-                            attempts_log.append(
-                                f"warp/{client_name}: refresh_failed ({sanitize_yt_error(e, 70)})"
-                            )
-                            break
-                    attempts_log.append(f"{strategy_name}/{client_name}: {sanitize_yt_error(e, 90)}")
-                    break
 
-                if too_big:
-                    size_error = True
-                    continue
-                if err_obj:
-                    last_error = err_obj
-                    attempts_log.append(f"{strategy_name}/{client_name}: {sanitize_yt_error(err_obj, 90)}")
-                    break
-                if is_real_downloader:
-                    _remember_working_mode(strategy_name, client_name, False, ex_args)
-                _record_diag(
-                    True,
-                    strategy=strategy_name,
-                    client=client_name,
-                    cookies=False,
-                    height=height,
-                    attempts=attempts_log,
-                )
-                return res
-        if is_unavailable_permanently:
-            break
+                    if too_big:
+                        size_error = True
+                        continue
+                    if err_obj:
+                        last_error = err_obj
+                        attempts_log.append(f"{strategy_name}/{client_name}: {sanitize_yt_error(err_obj, 90)}")
+                        break
+                    if is_real_downloader:
+                        _remember_working_mode(strategy_name, client_name, False, ex_args)
+                    _record_diag(
+                        True,
+                        strategy=strategy_name,
+                        client=client_name,
+                        cookies=False,
+                        height=height,
+                        attempts=attempts_log,
+                    )
+                    return res
+            if is_unavailable_permanently or size_error:
+                break
 
     has_yt_cookies = False
     try:
@@ -674,12 +697,19 @@ async def download_youtube(
     # пробуем скачать чистую аудиодорожку (M4A/MP3), чтобы пользователь получил контент
     if size_error:
         logger.info(f"[YouTube] Видео превышает 50 МБ даже в 360p. Скачиваю аудиодорожку...")
-        audio_passes = [
-            (strategies, False, "visionos", visionos_args),
-            (strategies, False, "android_vr", android_vr_args),
-        ]
-        if has_yt_cookies:
-            audio_passes.append((cookie_strategies, True, "default", None))
+        if has_yt_cookies and is_real_downloader:
+            audio_passes = [
+                (cookie_strategies, True, "default", None),
+                (strategies, False, "visionos", visionos_args),
+                (strategies, False, "android_vr", android_vr_args),
+            ]
+        else:
+            audio_passes = [
+                (strategies, False, "visionos", visionos_args),
+                (strategies, False, "android_vr", android_vr_args),
+            ]
+            if has_yt_cookies:
+                audio_passes.append((cookie_strategies, True, "default", None))
         for strat_list, use_c, client_name, ex_args in audio_passes:
             for strategy_name, strategy_proxy in strat_list:
                 try:

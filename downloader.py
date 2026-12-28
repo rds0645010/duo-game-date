@@ -871,6 +871,202 @@ def setup_cookies_file(platform: str = None) -> Optional[str]:
         return None
 
 
+def _fmt_duration_short(seconds: float) -> str:
+    sec = max(0, int(round(seconds or 0)))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    if h > 0:
+        return f"{h}ч {m}м"
+    if m > 0:
+        return f"{m}м {s:02d}с"
+    return f"{s}с"
+
+
+def select_youtube_format_plan(info: dict, max_size_bytes: int = 50 * 1024 * 1024) -> Dict[str, Any]:
+    """
+    По уже извлечённым метаданным YouTube за 1 проход решает, что качать:
+    - live stream -> {"mode": "live"}
+    - видео нужного качества (1280 -> 720 -> 480 -> 360), гарантированно <= ~47.5 МБ
+    - только аудио (M4A/MP3/WebM), если даже 360p превышает лимит Telegram 50 МБ
+    - fallback -> если в метаданных нет оценок размера/битрейта
+    """
+    if not info or not isinstance(info, dict):
+        return {"mode": "fallback"}
+    if info.get("is_live"):
+        return {"mode": "live"}
+
+    duration = float(info.get("duration") or 0)
+    raw_formats = info.get("formats") or []
+    formats = [
+        f for f in raw_formats
+        if isinstance(f, dict)
+        and f.get("format_id")
+        and f.get("ext") != "mhtml"
+        and str(f.get("protocol") or "").lower() != "mhtml"
+        and str(f.get("vcodec") or "").lower() != "images"
+    ]
+    if not formats:
+        return {"mode": "fallback"}
+
+    def _est_bytes(fmt: dict) -> float:
+        fs = fmt.get("filesize") or fmt.get("filesize_approx") or 0
+        if fs and fs > 0:
+            return float(fs)
+        br = fmt.get("tbr") or fmt.get("vbr") or fmt.get("abr") or 0
+        if br and br > 0 and duration > 0:
+            return float(br) * 1000.0 / 8.0 * duration
+        return 0.0
+
+    audio_budget = max_size_bytes - 1024 * 1024
+    video_budget = max_size_bytes - int(2.5 * 1024 * 1024)
+
+    audio_only_fmts = [
+        f for f in formats
+        if str(f.get("vcodec") or "none").lower() == "none"
+        and str(f.get("acodec") or "none").lower() != "none"
+    ]
+
+    def _audio_rank(f: dict):
+        ext = str(f.get("ext") or "").lower()
+        pref = 3 if ext == "m4a" else (2 if ext == "mp3" else (1 if ext in ("webm", "opus", "ogg") else 0))
+        return (pref, float(f.get("abr") or f.get("tbr") or 0))
+
+    best_audio = None
+    best_audio_est = 0.0
+    if audio_only_fmts:
+        fitting_a = [f for f in audio_only_fmts if 0 < _est_bytes(f) <= audio_budget]
+        if fitting_a:
+            best_audio = max(fitting_a, key=_audio_rank)
+            best_audio_est = _est_bytes(best_audio)
+        else:
+            unknown_a = [f for f in audio_only_fmts if _est_bytes(f) <= 0]
+            if unknown_a and duration <= 1800:
+                best_audio = max(unknown_a, key=_audio_rank)
+                best_audio_est = 0.0
+            else:
+                known_a = [f for f in audio_only_fmts if _est_bytes(f) > 0]
+                if known_a:
+                    best_audio = min(known_a, key=_est_bytes)
+                    best_audio_est = _est_bytes(best_audio)
+
+    def _vcodec_pref(f: dict) -> int:
+        vc = str(f.get("vcodec") or "").lower()
+        ext = str(f.get("ext") or "").lower()
+        if vc.startswith("avc1"):
+            return 3 if ext == "mp4" else 2
+        if ext == "mp4":
+            return 2
+        return 1
+
+    any_size_known = any(_est_bytes(f) > 0 for f in formats)
+    if not any_size_known and duration <= 0:
+        return {"mode": "fallback"}
+
+    muxed_fmts = [
+        f for f in formats
+        if str(f.get("vcodec") or "none").lower() != "none"
+        and str(f.get("acodec") or "none").lower() != "none"
+    ]
+    dash_v_fmts = [
+        f for f in formats
+        if str(f.get("vcodec") or "none").lower() != "none"
+        and str(f.get("acodec") or "none").lower() == "none"
+    ]
+    max_avail_h = max((int(f.get("height") or 0) for f in (dash_v_fmts + muxed_fmts)), default=0)
+
+    for target_h in (1280, 720, 480, 360):
+        # 1. Пробуем DASH video + лучший fitting audio (наилучшее качество/размер для YouTube)
+        v_candidates = [
+            f for f in dash_v_fmts
+            if (f.get("height") or 0) > 0 and (f.get("height") or 0) <= target_h
+        ]
+        if v_candidates and best_audio is not None:
+            v_known_fit = []
+            for vf in v_candidates:
+                est_v = _est_bytes(vf)
+                if est_v > 0 and (est_v + best_audio_est) <= video_budget:
+                    v_known_fit.append((vf, est_v + best_audio_est))
+            if v_known_fit:
+                best_v, total_est = max(
+                    v_known_fit,
+                    key=lambda pair: (
+                        int(pair[0].get("height") or 0),
+                        _vcodec_pref(pair[0]),
+                        float(pair[0].get("tbr") or pair[0].get("vbr") or 0),
+                    ),
+                )
+                sel_h = int(best_v.get("height") or target_h)
+                return {
+                    "mode": "video",
+                    "height": sel_h,
+                    "format_spec": f"{best_v['format_id']}+{best_audio['format_id']}",
+                    "est_bytes": int(total_est),
+                    "duration": int(duration),
+                    "low_quality": sel_h < min(max_avail_h, 720),
+                }
+            # Для коротких роликов (<= 5 мин) допускаем неизвестный размер, если ничего не оценено
+            if duration <= 300:
+                v_unk = [vf for vf in v_candidates if _est_bytes(vf) <= 0]
+                if v_unk and not v_known_fit and not any(_est_bytes(vf) > 0 for vf in v_candidates):
+                    best_v = max(v_unk, key=lambda f: (int(f.get("height") or 0), _vcodec_pref(f)))
+                    sel_h = int(best_v.get("height") or target_h)
+                    return {
+                        "mode": "video",
+                        "height": sel_h,
+                        "format_spec": f"{best_v['format_id']}+{best_audio['format_id']}",
+                        "est_bytes": 0,
+                        "duration": int(duration),
+                        "low_quality": sel_h < min(max_avail_h, 720),
+                    }
+
+        # 2. Пробуем готовый muxed-поток (видео+звук в одном файле)
+        m_candidates = [
+            f for f in muxed_fmts
+            if (f.get("height") or 0) > 0 and (f.get("height") or 0) <= target_h
+        ]
+        if m_candidates:
+            m_fit = [(mf, _est_bytes(mf)) for mf in m_candidates if 0 < _est_bytes(mf) <= video_budget]
+            if m_fit:
+                best_m, total_est = max(
+                    m_fit,
+                    key=lambda pair: (int(pair[0].get("height") or 0), _vcodec_pref(pair[0]), float(pair[0].get("tbr") or 0)),
+                )
+                sel_h = int(best_m.get("height") or target_h)
+                return {
+                    "mode": "video",
+                    "height": sel_h,
+                    "format_spec": str(best_m["format_id"]),
+                    "est_bytes": int(total_est),
+                    "duration": int(duration),
+                    "low_quality": sel_h < min(max_avail_h, 720),
+                }
+            if duration <= 480:
+                m_unk = [mf for mf in m_candidates if _est_bytes(mf) <= 0]
+                if m_unk and not any(_est_bytes(mf) > 0 for mf in m_candidates):
+                    best_m = max(m_unk, key=lambda f: (int(f.get("height") or 0), _vcodec_pref(f)))
+                    sel_h = int(best_m.get("height") or target_h)
+                    return {
+                        "mode": "video",
+                        "height": sel_h,
+                        "format_spec": str(best_m["format_id"]),
+                        "est_bytes": 0,
+                        "duration": int(duration),
+                        "low_quality": sel_h < min(max_avail_h, 720),
+                    }
+
+    # Ни одно качество (даже 360p) не влезло в 47.5 МБ -> сразу качаем только аудио
+    if best_audio is not None or (duration >= 900 and audio_only_fmts):
+        return {
+            "mode": "audio",
+            "height": 0,
+            "format_spec": str(best_audio["format_id"]) if best_audio is not None else "bestaudio[ext=m4a]/bestaudio/best",
+            "est_bytes": int(best_audio_est),
+            "duration": int(duration),
+        }
+
+    return {"mode": "fallback"}
+
+
 def _download_ytdlp_sync(
     url: str,
     output_prefix: str,
@@ -884,6 +1080,7 @@ def _download_ytdlp_sync(
     progress_callback = None,
     event_loop = None,
     audio_only: bool = False,
+    smart_select: bool = False,
 ):
     """
     Синхронное скачивание через yt-dlp (запускается в asyncio.to_thread).
@@ -1087,9 +1284,47 @@ def _download_ytdlp_sync(
                 'ffmpeg': ['-movflags', '+faststart']
             }
 
+    low_quality_from_plan = False
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
+            if smart_select and plat == "youtube" and not audio_only:
+                info = ydl.extract_info(url, download=False)
+                plan = select_youtube_format_plan(info, max_size_bytes=max_size_bytes)
+                p_mode = plan.get("mode")
+                if p_mode == "live":
+                    raise Exception("live_stream: это прямой эфир")
+                elif p_mode == "audio":
+                    audio_only = True
+                    chosen_fmt = plan["format_spec"]
+                    ydl.params['format'] = chosen_fmt
+                    ydl.params.pop('merge_output_format', None)
+                    ydl.params.pop('postprocessor_args', None)
+                    ydl.format_selector = ydl.build_format_selector(chosen_fmt)
+                    if progress_callback and event_loop:
+                        dur_str = _fmt_duration_short(plan.get("duration", 0))
+                        asyncio.run_coroutine_threadsafe(
+                            progress_callback(0, 0, 0, 0, phase=f"🎧 Ролик длинный ({dur_str}) > 50 МБ — сразу качаю звук..."),
+                            event_loop,
+                        )
+                elif p_mode == "video":
+                    chosen_fmt = plan["format_spec"]
+                    low_quality_from_plan = bool(plan.get("low_quality"))
+                    ydl.params['format'] = chosen_fmt
+                    ydl.format_selector = ydl.build_format_selector(chosen_fmt)
+                    if progress_callback and event_loop:
+                        est_mb = (plan.get("est_bytes") or 0) / 1048576.0
+                        msg_p = (
+                            f"🎬 Выбрано {plan['height']}p (~{est_mb:.1f} МБ), скачиваю..."
+                            if est_mb > 0
+                            else f"🎬 Выбрано {plan['height']}p, скачиваю..."
+                        )
+                        asyncio.run_coroutine_threadsafe(
+                            progress_callback(0, 0, 0, 0, phase=msg_p),
+                            event_loop,
+                        )
+                info = ydl.process_ie_result(info, download=True)
+            else:
+                info = ydl.extract_info(url, download=True)
 
         # Ищем именно итоговый файл текущей попытки (для видео — только склеенный, не .f140.m4a).
         allowed_exts = ("m4a", "mp3", "opus", "aac", "mp4", "webm") if audio_only else ("mp4", "mkv", "webm")
@@ -1129,6 +1364,7 @@ def _download_ytdlp_sync(
                     ),
                     "filesize": os.path.getsize(cand),
                     "is_audio": audio_only,
+                    "low_quality_notice": low_quality_from_plan,
                     "music_info": music_inf,
                     "music": track_name,
                 }

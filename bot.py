@@ -857,10 +857,16 @@ async def storage_janitor(interval_seconds: int = 900, max_age_seconds: int = 2 
                 except OSError:
                     pass
 
+            try:
+                import downloader as _dl_jan
+                _dl_jan._prune_ytdlp_cache()
+            except Exception:
+                pass
             pruned = await db.run_db(db.cleanup_old_db_records, DB_PATH)
             rolled = await db.run_db(db.rollup_and_prune_analytics, 90, DB_PATH)
             pruned_total = (sum(pruned.values()) if isinstance(pruned, dict) else 0) + int(rolled or 0)
             if removed or stale_sids or pruned_total:
+                telemetry.reclaim_memory("janitor")
                 logging.info(
                     f"🧹 Janitor: удалено файлов {removed} ({freed / 1048576:.1f} МБ), "
                     f"выгружено слайдшоу из RAM: {len(stale_sids)}, очищено в БД: {pruned}, rollup: {rolled}"
@@ -913,8 +919,13 @@ async def main():
     try:
         if bot:
             try:
+                start_desc = (
+                    "Главное меню и игры в DUO"
+                    if routers.webapp_api.is_duo_invites_enabled()
+                    else "Загрузчик TikTok, Reels, Shorts и музыки"
+                )
                 await bot.set_my_commands([
-                    types.BotCommand(command="start", description="Главное меню и игры в DUO"),
+                    types.BotCommand(command="start", description=start_desc),
                     types.BotCommand(command="music", description="Поиск и скачивание треков (Spotify/MP3)"),
                     types.BotCommand(command="settings", description="Настройки подписи медиа"),
                 ])

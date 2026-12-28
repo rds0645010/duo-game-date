@@ -33,7 +33,13 @@ async def get_http_session() -> aiohttp.ClientSession:
         except Exception as e:
             logger.debug(f"Closing stale HTTP session notice: {e}")
 
-    connector = aiohttp.TCPConnector(limit=30, ttl_dns_cache=300)
+    connector = aiohttp.TCPConnector(
+        limit=30,
+        limit_per_host=10,
+        ttl_dns_cache=600,
+        keepalive_timeout=60,
+        enable_cleanup_closed=True,
+    )
     _session = aiohttp.ClientSession(connector=connector)
     _session_loop = loop
     return _session

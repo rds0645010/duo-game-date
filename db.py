@@ -1111,6 +1111,7 @@ def get_analytics_summary(days: int = 1, db_path: str = None) -> Dict[str, Any]:
     peak_ram_mb = 0.0
     by_platform: Dict[str, int] = {}
     by_mode: Dict[str, int] = {}
+    avg_ms_by_platform: Dict[str, int] = {}
     top_errors: List[Dict[str, Any]] = []
     active_users_set_count = 0
     archived_max_users = 0
@@ -1202,6 +1203,26 @@ def get_analytics_summary(days: int = 1, db_path: str = None) -> Dict[str, Any]:
             active_users_set_count = int(act_row[0] or 0) if act_row else 0
             top_errors = [{"code": str(r[0]), "count": int(r[1] or 0)} for r in err_rows if r and r[0]]
 
+            if cutoff_day:
+                spd_rows = cur.execute("""
+                    SELECT COALESCE(NULLIF(platform, ''), 'other'), AVG(duration_ms)
+                    FROM analytics_events
+                    WHERE day >= ? AND status = 'ok' AND duration_ms > 0
+                      AND event_type IN ('download', 'inline', 'music', 'slideshow')
+                    GROUP BY COALESCE(NULLIF(platform, ''), 'other')
+                """, (cutoff_day,)).fetchall()
+            else:
+                spd_rows = cur.execute("""
+                    SELECT COALESCE(NULLIF(platform, ''), 'other'), AVG(duration_ms)
+                    FROM analytics_events
+                    WHERE status = 'ok' AND duration_ms > 0
+                      AND event_type IN ('download', 'inline', 'music', 'slideshow')
+                    GROUP BY COALESCE(NULLIF(platform, ''), 'other')
+                """).fetchall()
+            for sp_plat, sp_avg in spd_rows:
+                if sp_avg and float(sp_avg) > 0:
+                    avg_ms_by_platform[str(sp_plat)] = int(round(float(sp_avg)))
+
             # 2. Архивированные дни из daily_metrics (исключая дни, которые ещё есть в raw)
             dm_rows = cur.execute(f"""
                 SELECT day, platform, total_ok, total_cache, total_err, unique_users, total_bytes, max_ram_mb
@@ -1246,6 +1267,7 @@ def get_analytics_summary(days: int = 1, db_path: str = None) -> Dict[str, Any]:
         "peak_ram_mb": round(peak_ram_mb, 1),
         "by_platform": dict(sorted(by_platform.items(), key=lambda kv: kv[1], reverse=True)),
         "by_mode": dict(sorted(by_mode.items(), key=lambda kv: kv[1], reverse=True)),
+        "avg_ms_by_platform": dict(sorted(avg_ms_by_platform.items(), key=lambda kv: kv[1])),
         "top_errors": top_errors,
     }
 

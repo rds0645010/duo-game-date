@@ -315,7 +315,7 @@ async def parse_tiktok(url: str, proxy: Optional[str] = None, warp_proxy_module 
     for strat_name, strat_proxy in strategies:
         # 1. Пробуем TikWM (быстрый таймаут 2.5с, чтобы при сбое не задерживать переход на SSSTik)
         urls_to_try = [target_url]
-        if target_url != url:
+        if target_url != url and ("/video/" not in target_url and "/photo/" not in target_url):
             urls_to_try.append(url)
 
         for u_candidate in urls_to_try:
@@ -437,7 +437,7 @@ async def download_file_stream(
                 url,
                 headers=headers,
                 proxy=cur_proxy,
-                timeout=aiohttp.ClientTimeout(total=18, sock_connect=4, sock_read=8),
+                timeout=aiohttp.ClientTimeout(total=16, sock_connect=4, sock_read=6),
             ) as resp:
                 if resp.status != 200:
                     raise Exception(f"HTTP {resp.status} while downloading TikTok stream")
@@ -544,34 +544,50 @@ async def download_tiktok(
 
             if not downloaded_ok:
                 v_lower = (video_url or "").lower()
-                alt_parsers = []
+                alt_tasks = []
                 if "tikcdn.io" not in v_lower and "ssstik" not in v_lower:
-                    alt_parsers.append(("SSSTik", _parse_ssstik))
+                    alt_tasks.append(("SSSTik", _parse_ssstik))
                 if "tikmate" not in v_lower:
-                    alt_parsers.append(("Tikmate", _parse_tikmate))
+                    alt_tasks.append(("Tikmate", _parse_tikmate))
 
-                for p_name, p_fn in alt_parsers:
+                if alt_tasks:
+                    running = {asyncio.create_task(p_fn(clean_url, proxy=proxy_url)): p_name for p_name, p_fn in alt_tasks}
+                    pending = set(running.keys())
                     try:
-                        alt_res = await p_fn(clean_url, proxy=proxy_url)
-                        alt_url = alt_res.get("video_url") if alt_res else None
-                        if not alt_url:
-                            continue
-                        await download_file_stream(alt_url, dest_file, proxy=proxy_url, progress_callback=progress_callback)
-                        if is_valid_mp4_file(dest_file, allow_audio=False):
-                            video_url = alt_url
-                            downloaded_ok = True
-                            logger.info(f"✅ [TikTok] Видео восстановлено через fallback {p_name}")
-                            break
-                        if os.path.exists(dest_file):
-                            os.remove(dest_file)
-                    except Exception as alt_err:
-                        last_dl_err = alt_err
-                        logger.debug(f"TikTok fallback {p_name} failed: {alt_err}")
-                        if os.path.exists(dest_file):
-                            try:
-                                os.remove(dest_file)
-                            except OSError:
-                                pass
+                        while pending and not downloaded_ok:
+                            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                            for task in done:
+                                p_name = running[task]
+                                try:
+                                    alt_res = task.result()
+                                except Exception as alt_err:
+                                    last_dl_err = alt_err
+                                    continue
+                                alt_url = alt_res.get("video_url") if alt_res else None
+                                if not alt_url:
+                                    continue
+                                try:
+                                    await download_file_stream(alt_url, dest_file, proxy=proxy_url, progress_callback=progress_callback)
+                                    if is_valid_mp4_file(dest_file, allow_audio=False):
+                                        video_url = alt_url
+                                        downloaded_ok = True
+                                        logger.info(f"✅ [TikTok] Видео восстановлено через fallback {p_name}")
+                                        break
+                                    if os.path.exists(dest_file):
+                                        os.remove(dest_file)
+                                except Exception as alt_err:
+                                    last_dl_err = alt_err
+                                    logger.debug(f"TikTok fallback {p_name} failed: {alt_err}")
+                                    if os.path.exists(dest_file):
+                                        try:
+                                            os.remove(dest_file)
+                                        except OSError:
+                                            pass
+                    finally:
+                        for task in pending:
+                            task.cancel()
+                        if pending:
+                            await asyncio.gather(*pending, return_exceptions=True)
 
             if not downloaded_ok:
                 try:

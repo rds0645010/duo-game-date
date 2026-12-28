@@ -28,6 +28,11 @@ logger = logging.getLogger(__name__)
 router = Router(name="webapp_api")
 
 
+def is_duo_invites_enabled() -> bool:
+    """Обратимый флаг игровых приглашений DUO (по умолчанию выключено для чистого/быстрого режима)."""
+    return os.getenv("DUO_INVITES_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
+
+
 @router.message(CommandStart())
 async def cmd_start(message: types.Message, command: CommandObject = None):
     a = _app()
@@ -58,6 +63,12 @@ async def cmd_start(message: types.Message, command: CommandObject = None):
             logging.error(f"Error handling dl_ start: {e}")
 
     if command and command.args and command.args.startswith("inv_"):
+        if not is_duo_invites_enabled():
+            await message.answer(
+                "ℹ️ Игровые приглашения DUO сейчас отключены — бот работает в быстром режиме медиа-загрузчика.\n"
+                "Просто отправь ссылку на TikTok, Instagram Reels, YouTube или музыку!",
+            )
+            return
         try:
             inv_id_str = command.args.replace("inv_", "").strip()
             if inv_id_str.isdigit():
@@ -92,40 +103,61 @@ async def cmd_start(message: types.Message, command: CommandObject = None):
         except Exception as e:
             logging.error(f"Error handling deep link invite: {e}")
 
-    welcome_text = (
-        f"👾 **DUO — ИГРЫ И ЗАГРУЗЧИК МЕДИА БЕЗ РЕКЛАМЫ** 🎮\n"
-        f"━━━━━━━━━━━━━━━━━━━\n"
-        f"Привет, {user.first_name}! 👋\n\n"
-        f"✨ **Совместные игры в DUO:**\n"
-        f"• Зови тиммейтов в любимые игры за 2 клика\n"
-        f"• Назначай тайминги и собирай дуэты\n\n"
-        f"📥 **Загрузка видео и музыки:**\n"
-        f"• Отправь ссылку на **TikTok, Shorts, Reels, Spotify или SoundCloud**\n"
-        f"• Для поиска любого трека напиши: `/music <название>`\n"
-        f"• В чатах с друзьями пиши: `@duo_play_date_bot <ссылка>`\n"
-        f"━━━━━━━━━━━━━━━━━━━\n"
-        f"Открой лобби игр ниже или скинь ссылку прямо в чат 👇"
-    )
-
-    kb_rows = [
-        [InlineKeyboardButton(text="🎮 Открыть лобби DUO ✨", web_app=WebAppInfo(url=app_link))],
-        [
-            InlineKeyboardButton(text="🎵 Найти музыку (/music)", callback_data="btn_music_search"),
-            InlineKeyboardButton(text="⚙️ Настройки", callback_data="open_settings"),
-        ],
-    ]
+    if is_duo_invites_enabled():
+        welcome_text = (
+            f"👾 **DUO — ИГРЫ И ЗАГРУЗЧИК МЕДИА БЕЗ РЕКЛАМЫ** 🎮\n"
+            f"━━━━━━━━━━━━━━━━━━━\n"
+            f"Привет, {user.first_name}! 👋\n\n"
+            f"✨ **Совместные игры в DUO:**\n"
+            f"• Зови тиммейтов в любимые игры за 2 клика\n"
+            f"• Назначай тайминги и собирай дуэты\n\n"
+            f"📥 **Загрузка видео и музыки:**\n"
+            f"• Отправь ссылку на **TikTok, Shorts, Reels, Spotify или SoundCloud**\n"
+            f"• Для поиска любого трека напиши: `/music <название>`\n"
+            f"• В чатах с друзьями пиши: `@duo_play_date_bot <ссылка>`\n"
+            f"━━━━━━━━━━━━━━━━━━━\n"
+            f"Открой лобби игр ниже или скинь ссылку прямо в чат 👇"
+        )
+        kb_rows = [
+            [InlineKeyboardButton(text="🎮 Открыть лобби DUO ✨", web_app=WebAppInfo(url=app_link))],
+            [
+                InlineKeyboardButton(text="🎵 Найти музыку (/music)", callback_data="btn_music_search"),
+                InlineKeyboardButton(text="⚙️ Настройки", callback_data="open_settings"),
+            ],
+        ]
+    else:
+        welcome_text = (
+            f"⚡ **БЫСТРЫЙ ЗАГРУЗЧИК МЕДИА БЕЗ РЕКЛАМЫ** 🎬\n"
+            f"━━━━━━━━━━━━━━━━━━━\n"
+            f"Привет, {user.first_name}! 👋\n\n"
+            f"📥 **Что умею:**\n"
+            f"• **TikTok** — видео без водяных знаков и фото-слайдшоу\n"
+            f"• **Instagram** — Reels, публикации и карусели\n"
+            f"• **YouTube** — видео, Shorts (или сразу звук для длинных > 50 МБ)\n"
+            f"• **Spotify / SoundCloud** — поиск треков через `/music <название>`\n"
+            f"• В чатах с друзьями пиши: `@duo_play_date_bot <ссылка>`\n"
+            f"━━━━━━━━━━━━━━━━━━━\n"
+            f"Просто скинь ссылку прямо сюда 👇"
+        )
+        kb_rows = [
+            [
+                InlineKeyboardButton(text="🎵 Найти музыку (/music)", callback_data="btn_music_search"),
+                InlineKeyboardButton(text="⚙️ Настройки", callback_data="open_settings"),
+            ],
+        ]
     # Кнопка мониторинга отображается СТРОГО только администратору (ADMIN_ID)
     if a.is_bot_admin(user.id):
         kb_rows.append([InlineKeyboardButton(text="📊 Панель админа", callback_data="adm:home")])
     keyboard = InlineKeyboardMarkup(inline_keyboard=kb_rows)
 
-    try:
-        await a.bot.set_chat_menu_button(
-            chat_id=message.chat.id,
-            menu_button=MenuButtonWebApp(text="🎮 DUO", web_app=WebAppInfo(url=app_link)),
-        )
-    except Exception as e:
-        logging.warning(f"Menu button warning: {e}")
+    if is_duo_invites_enabled():
+        try:
+            await a.bot.set_chat_menu_button(
+                chat_id=message.chat.id,
+                menu_button=MenuButtonWebApp(text="🎮 DUO", web_app=WebAppInfo(url=app_link)),
+            )
+        except Exception as e:
+            logging.warning(f"Menu button warning: {e}")
 
     await message.answer(welcome_text, reply_markup=keyboard, parse_mode="Markdown")
 
@@ -138,13 +170,13 @@ def get_settings_keyboard(user_id: int) -> InlineKeyboardMarkup:
     toggle_cap = "0" if is_caption else "1"
     pm_btn = "🟢 Архив в ЛС: Включен" if is_pm_save else "⚪ Архив в ЛС: Выключен (чистая личка)"
     toggle_pm = "0" if is_pm_save else "1"
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text=f"{cap_btn} (сменить)", callback_data=f"toggle_caption_{toggle_cap}")],
-            [InlineKeyboardButton(text=f"{pm_btn} (сменить)", callback_data=f"toggle_pm_{toggle_pm}")],
-            [InlineKeyboardButton(text="🎮 Открыть лобби DUO ✨", web_app=WebAppInfo(url=a.get_app_url()))],
-        ]
-    )
+    rows = [
+        [InlineKeyboardButton(text=f"{cap_btn} (сменить)", callback_data=f"toggle_caption_{toggle_cap}")],
+        [InlineKeyboardButton(text=f"{pm_btn} (сменить)", callback_data=f"toggle_pm_{toggle_pm}")],
+    ]
+    if is_duo_invites_enabled():
+        rows.append([InlineKeyboardButton(text="🎮 Открыть лобби DUO ✨", web_app=WebAppInfo(url=a.get_app_url()))])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def get_settings_text(user_id: int) -> str:
@@ -161,8 +193,9 @@ def get_settings_text(user_id: int) -> str:
         if is_pm_save
         else "⚪ <b>Выключен (по умолчанию)</b> — личка бота остаётся чистой, сообщения мгновенно удаляются после отправки другу"
     )
+    title_hdr = "⚙️ <b>НАСТРОЙКИ ЗАГРУЗЧИКА И DUO</b>" if is_duo_invites_enabled() else "⚙️ <b>НАСТРОЙКИ ЗАГРУЗЧИКА</b>"
     return (
-        "⚙️ <b>НАСТРОЙКИ ЗАГРУЗЧИКА И DUO</b>\n"
+        f"{title_hdr}\n"
         "━━━━━━━━━━━━━━━━━━━\n\n"
         "💬 <b>Подпись к видео (при отправке через @):</b>\n"
         f"{mode_descr}\n\n"
@@ -238,6 +271,9 @@ async def callback_toggle_pm(callback: types.CallbackQuery):
 
 @router.callback_query(F.data.startswith("accept_"))
 async def handle_accept(callback: types.CallbackQuery):
+    if not is_duo_invites_enabled():
+        await callback.answer("Игровые приглашения сейчас отключены", show_alert=False)
+        return
     a = _app()
     parts = callback.data.split("_")
     sender_id = int(parts[1]) if len(parts) > 1 and parts[1] != "0" else None
@@ -265,6 +301,9 @@ async def handle_accept(callback: types.CallbackQuery):
 
 @router.callback_query(F.data.startswith("later_"))
 async def handle_later(callback: types.CallbackQuery):
+    if not is_duo_invites_enabled():
+        await callback.answer("Игровые приглашения сейчас отключены", show_alert=False)
+        return
     a = _app()
     parts = callback.data.split("_")
     sender_id = int(parts[1]) if len(parts) > 1 and parts[1] != "0" else None
@@ -290,6 +329,9 @@ async def handle_later(callback: types.CallbackQuery):
 
 @router.callback_query(F.data.startswith("decline_"))
 async def handle_decline(callback: types.CallbackQuery):
+    if not is_duo_invites_enabled():
+        await callback.answer("Игровые приглашения сейчас отключены", show_alert=False)
+        return
     a = _app()
     parts = callback.data.split("_")
     sender_id = int(parts[1]) if len(parts) > 1 and parts[1] != "0" else None
@@ -448,6 +490,8 @@ async def handle_api_check_user(request):
         if raw_init and a.BOT_TOKEN:
             if not verify_telegram_init_data(raw_init, a.BOT_TOKEN):
                 return web.json_response({"found": False, "error": "invalid_init_data"}, status=403)
+        if not is_duo_invites_enabled():
+            return web.json_response({"found": False, "error": "invites_disabled"}, status=404)
 
         username = request.query.get("username", "").strip()
         if not username:
@@ -470,6 +514,8 @@ async def handle_api_send_invite(request):
             verified = verify_telegram_init_data(raw_init, a.BOT_TOKEN)
             if not verified:
                 return web.json_response({"success": False, "error": "invalid_init_data"}, status=403)
+        if not is_duo_invites_enabled():
+            return web.json_response({"success": False, "error": "invites_disabled"}, status=404)
 
         sender_id = data.get("sender_id")
         sender_name = data.get("sender_name", "Тиммейт")
@@ -651,8 +697,9 @@ def create_web_app():
     app.router.add_get("/api/logs", handle_api_logs)
     app.router.add_get("/api/warp", handle_api_warp)
     app.router.add_get("/api/test_dl", handle_api_test_dl)
-    app.router.add_get("/api/check_user", handle_api_check_user)
-    app.router.add_post("/api/send_invite", handle_api_send_invite)
+    if is_duo_invites_enabled():
+        app.router.add_get("/api/check_user", handle_api_check_user)
+        app.router.add_post("/api/send_invite", handle_api_send_invite)
     app.router.add_get("/api/admin/overview", _monitoring.handle_admin_overview)
     app.router.add_get("/api/admin/timeseries", _monitoring.handle_admin_timeseries)
     app.router.add_get("/api/admin/logs", _monitoring.handle_admin_logs)
