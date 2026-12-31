@@ -418,11 +418,14 @@ async def handle_stream_video(request: web.Request) -> web.StreamResponse:
     media_key = request.match_info.get("media_key", "")
     token = media_key.replace(".mp4", "").replace(".jpg", "").strip()
 
-    target_url, db_file_path = a.get_dl_token_info(token)
-    if not target_url and not db_file_path:
-        return web.Response(text="Token not found or expired", status=404)
-
-    file_path = a._stream_files.get(token) or db_file_path
+    # Быстрый путь для временных RAM-токенов (up_...): 0 обращений к БД
+    file_path = a._stream_files.get(token)
+    target_url = None
+    if not file_path or not os.path.exists(file_path):
+        target_url, db_file_path = a.get_dl_token_info(token)
+        if not target_url and not db_file_path:
+            return web.Response(text="Token not found or expired", status=404)
+        file_path = file_path or db_file_path
     if not file_path or not os.path.exists(file_path):
         for fname in os.listdir(DOWNLOAD_DIR):
             if token in fname and (fname.endswith(".mp4") or fname.endswith(".jpg")):

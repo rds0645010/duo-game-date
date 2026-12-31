@@ -558,6 +558,7 @@ async def execute_inline_delivery(inline_message_id: str, token: str, user_id: i
                             a.track_background_task(a._expire_stream_file(token, f_path, delay=300))
                             ext = "jpg" if is_photo else "mp4"
                             stream_fallback_url = f"{a.RENDER_EXTERNAL_URL}/stream/{token}.{ext}"
+                            trace.step("inline_stream_fallback")
                             logging.info(f"Using stream fallback URL for inline delivery: {stream_fallback_url}")
                         else:
                             try:

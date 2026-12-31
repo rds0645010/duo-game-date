@@ -731,6 +731,41 @@ async def process_video_download(message: types.Message, url: str, received_ts: 
                 trace.step("upload_direct_fallback", str(direct_err)[:60])
                 logging.info(f"Direct URL send_video fallback to file ({direct_err})")
 
+        if sent is None and a.can_try_render_stream_upload(file_size):
+            tmp_tok, stream_u = a.register_ephemeral_stream_url(file_path, "mp4")
+            trace.step("upload_stream_try")
+            try:
+                s_sent = await a.bot.send_video(
+                    chat_id=message.chat.id,
+                    video=stream_u,
+                    caption=caption,
+                    reply_markup=None,
+                    parse_mode="HTML",
+                    duration=vid_duration,
+                    width=vid_width,
+                    height=vid_height,
+                    supports_streaming=True,
+                    request_timeout=18,
+                )
+                d_vid = getattr(s_sent, "video", None)
+                d_sz = getattr(d_vid, "file_size", None) if d_vid else None
+                if d_vid and getattr(d_vid, "file_id", None) and (d_sz is None or d_sz >= 16384):
+                    sent = s_sent
+                    upload_via = "render_stream"
+                    trace.step("upload_stream_ok")
+                else:
+                    if s_sent and getattr(s_sent, "message_id", None):
+                        try:
+                            await a.bot.delete_message(chat_id=message.chat.id, message_id=s_sent.message_id)
+                        except Exception:
+                            pass
+                    trace.step("upload_stream_fallback", "stub_small")
+            except Exception as st_err:
+                trace.step("upload_stream_fallback", str(st_err)[:60])
+                logging.info(f"Render /stream/ PM fallback to file ({st_err})")
+            finally:
+                a.release_ephemeral_stream_token(tmp_tok)
+
         if sent is None:
             for attempt in range(1, 3):
                 video_input = a.make_upload_input(file_path, file_size)
