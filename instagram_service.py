@@ -409,11 +409,10 @@ def _extract_instagram_metadata_sync(url: str, proxy_url: str = None, cookie_fil
     if cookie_file and os.path.exists(cookie_file):
         ydl_opts['cookiefile'] = cookie_file
 
-    try:
-        from yt_dlp.networking.impersonate import ImpersonateTarget
-        ydl_opts['impersonate'] = ImpersonateTarget('chrome')
-    except Exception:
-        pass
+    import downloader as _dl
+    imp_target = _dl.get_ytdlp_impersonate_target()
+    if imp_target is not None:
+        ydl_opts['impersonate'] = imp_target
 
     captured_data = {}
     with _IG_META_LOCK:
@@ -431,11 +430,18 @@ def _extract_instagram_metadata_sync(url: str, proxy_url: str = None, cookie_fil
 
         InstagramIE._real_extract = _patched_extract
         try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            for _imp_attempt in range(2):
                 try:
-                    ydl.extract_info(url, download=False)
-                except Exception:
-                    pass
+                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                        ydl.extract_info(url, download=False)
+                    break
+                except Exception as e:
+                    if _imp_attempt == 0 and 'impersonate' in ydl_opts and _dl.is_impersonate_unavailable_error(e):
+                        _dl.disable_ytdlp_impersonate()
+                        ydl_opts.pop('impersonate', None)
+                        continue
+                    logger.debug(f"Instagram yt-dlp metadata error: {e}")
+                    break
             return captured_data.get("result")
         except Exception as e:
             logger.debug(f"Instagram yt-dlp metadata error: {e}")

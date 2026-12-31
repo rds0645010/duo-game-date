@@ -1872,24 +1872,38 @@ def get_dl_token_info(token: str, db_path: str = None) -> Tuple[Optional[str], O
     return None, None
 
 
+def get_user_settings_pair(user_id: int, db_path: str = None) -> Tuple[bool, bool]:
+    """Читает (inline_caption, save_inline_to_pm) одним SQL-запросом и кэширует только при успехе БД."""
+    if not user_id:
+        return True, False
+    cap_mem, pm_mem = _get_user_settings_mem(user_id, db_path=db_path)
+    if cap_mem is not None and pm_mem is not None:
+        return cap_mem, pm_mem
+    cap_val, pm_val = True, False
+    try:
+        with get_db_connection(db_path) as conn:
+            row = conn.execute(
+                "SELECT inline_caption, save_inline_to_pm FROM user_settings WHERE user_id = ?", (user_id,)
+            ).fetchone()
+            if row is not None:
+                if row[0] is not None:
+                    cap_val = bool(row[0])
+                if len(row) > 1 and row[1] is not None:
+                    pm_val = bool(row[1])
+        _set_user_settings_mem(user_id, inline_caption=cap_val, save_inline_to_pm=pm_val, db_path=db_path)
+    except Exception as e:
+        logger.warning(f"get_user_settings_pair error for user {user_id}: {e}")
+    return cap_val, pm_val
+
+
 def get_user_inline_caption(user_id: int, db_path: str = None) -> bool:
     if not user_id:
         return True
     cap_mem, _ = _get_user_settings_mem(user_id, db_path=db_path)
     if cap_mem is not None:
         return cap_mem
-    val = True
-    try:
-        with get_db_connection(db_path) as conn:
-            row = conn.execute(
-                "SELECT inline_caption FROM user_settings WHERE user_id = ?", (user_id,)
-            ).fetchone()
-            if row is not None and row[0] is not None:
-                val = bool(row[0])
-    except Exception:
-        pass
-    _set_user_settings_mem(user_id, inline_caption=val, db_path=db_path)
-    return val
+    cap_val, _ = get_user_settings_pair(user_id, db_path=db_path)
+    return cap_val
 
 
 def set_user_inline_caption(user_id: int, enabled: bool, db_path: str = None):
@@ -1913,18 +1927,8 @@ def get_user_save_to_pm(user_id: int, db_path: str = None) -> bool:
     _, pm_mem = _get_user_settings_mem(user_id, db_path=db_path)
     if pm_mem is not None:
         return pm_mem
-    val = False
-    try:
-        with get_db_connection(db_path) as conn:
-            row = conn.execute(
-                "SELECT save_inline_to_pm FROM user_settings WHERE user_id = ?", (user_id,)
-            ).fetchone()
-            if row is not None and row[0] is not None:
-                val = bool(row[0])
-    except Exception:
-        pass
-    _set_user_settings_mem(user_id, save_inline_to_pm=val, db_path=db_path)
-    return val
+    _, pm_val = get_user_settings_pair(user_id, db_path=db_path)
+    return pm_val
 
 
 def set_user_save_to_pm(user_id: int, enabled: bool, db_path: str = None):
@@ -1941,8 +1945,8 @@ def set_user_save_to_pm(user_id: int, enabled: bool, db_path: str = None):
             """, (user_id, 1 if enabled else 0))
             conn.commit()
         _set_user_settings_mem(user_id, save_inline_to_pm=bool(enabled), db_path=db_path)
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning(f"set_user_save_to_pm error for user {user_id}: {e}")
 
 
 def get_cached_media(url: str, db_path: str = None) -> Optional[Dict[str, Any]]:

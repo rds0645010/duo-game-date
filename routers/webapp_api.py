@@ -451,7 +451,15 @@ async def handle_stream_video(request: web.Request) -> web.StreamResponse:
                     return web.Response(text=f"Download error: {e}", status=502)
 
     if file_path and os.path.exists(file_path):
-        content_type = "video/mp4" if file_path.endswith(".mp4") else "image/jpeg"
+        low_p = file_path.lower()
+        if low_p.endswith(".mp4") or media_key.lower().endswith(".mp4"):
+            content_type = "video/mp4"
+        elif low_p.endswith(".png"):
+            content_type = "image/png"
+        elif low_p.endswith(".webp"):
+            content_type = "image/webp"
+        else:
+            content_type = "image/jpeg"
         return web.FileResponse(
             file_path,
             headers={

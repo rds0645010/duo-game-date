@@ -1067,6 +1067,41 @@ def select_youtube_format_plan(info: dict, max_size_bytes: int = 50 * 1024 * 102
     return {"mode": "fallback"}
 
 
+_YTDLP_IMPERSONATE_DISABLED = False
+
+
+def get_ytdlp_impersonate_target():
+    """Возвращает ImpersonateTarget('chrome') если curl_cffi и yt-dlp поддерживают его."""
+    if _YTDLP_IMPERSONATE_DISABLED:
+        return None
+    try:
+        import curl_cffi  # noqa: F401
+        from yt_dlp.networking.impersonate import ImpersonateTarget
+        return ImpersonateTarget('chrome')
+    except Exception as imp_err:
+        logger.warning(
+            "curl_cffi impersonation недоступна: Instagram может вернуть login wall (%s)",
+            imp_err,
+        )
+        return None
+
+
+def is_impersonate_unavailable_error(err) -> bool:
+    low = str(err or "").lower()
+    return "impersonate target" in low and any(
+        k in low for k in ("not available", "missing dependencies", "list-impersonate-targets")
+    )
+
+
+def disable_ytdlp_impersonate() -> None:
+    global _YTDLP_IMPERSONATE_DISABLED
+    if not _YTDLP_IMPERSONATE_DISABLED:
+        _YTDLP_IMPERSONATE_DISABLED = True
+        logger.warning(
+            "yt-dlp отклонил ImpersonateTarget('chrome') — отключаю impersonate и повторяю без него"
+        )
+
+
 def _download_ytdlp_sync(
     url: str,
     output_prefix: str,
@@ -1236,15 +1271,9 @@ def _download_ytdlp_sync(
     if plat == "instagram":
         # Instagram отдаёт логин-стену обычному TLS-клиенту. curl_cffi
         # имитирует браузерный fingerprint, и yt-dlp проходит Polaris-запрос.
-        try:
-            import curl_cffi  # noqa: F401
-            from yt_dlp.networking.impersonate import ImpersonateTarget
-            ydl_opts['impersonate'] = ImpersonateTarget('chrome')
-        except Exception as imp_err:
-            logger.warning(
-                "curl_cffi impersonation недоступна: Instagram может вернуть login wall (%s)",
-                imp_err,
-            )
+        imp_target = get_ytdlp_impersonate_target()
+        if imp_target is not None:
+            ydl_opts['impersonate'] = imp_target
 
     merged_extractor_args = {}
     if extractor_args:
@@ -1286,45 +1315,55 @@ def _download_ytdlp_sync(
 
     low_quality_from_plan = False
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            if smart_select and plat == "youtube" and not audio_only:
-                info = ydl.extract_info(url, download=False)
-                plan = select_youtube_format_plan(info, max_size_bytes=max_size_bytes)
-                p_mode = plan.get("mode")
-                if p_mode == "live":
-                    raise Exception("live_stream: это прямой эфир")
-                elif p_mode == "audio":
-                    audio_only = True
-                    chosen_fmt = plan["format_spec"]
-                    ydl.params['format'] = chosen_fmt
-                    ydl.params.pop('merge_output_format', None)
-                    ydl.params.pop('postprocessor_args', None)
-                    ydl.format_selector = ydl.build_format_selector(chosen_fmt)
-                    if progress_callback and event_loop:
-                        dur_str = _fmt_duration_short(plan.get("duration", 0))
-                        asyncio.run_coroutine_threadsafe(
-                            progress_callback(0, 0, 0, 0, phase=f"🎧 Ролик длинный ({dur_str}) > 50 МБ — сразу качаю звук..."),
-                            event_loop,
-                        )
-                elif p_mode == "video":
-                    chosen_fmt = plan["format_spec"]
-                    low_quality_from_plan = bool(plan.get("low_quality"))
-                    ydl.params['format'] = chosen_fmt
-                    ydl.format_selector = ydl.build_format_selector(chosen_fmt)
-                    if progress_callback and event_loop:
-                        est_mb = (plan.get("est_bytes") or 0) / 1048576.0
-                        msg_p = (
-                            f"🎬 Выбрано {plan['height']}p (~{est_mb:.1f} МБ), скачиваю..."
-                            if est_mb > 0
-                            else f"🎬 Выбрано {plan['height']}p, скачиваю..."
-                        )
-                        asyncio.run_coroutine_threadsafe(
-                            progress_callback(0, 0, 0, 0, phase=msg_p),
-                            event_loop,
-                        )
-                info = ydl.process_ie_result(info, download=True)
-            else:
-                info = ydl.extract_info(url, download=True)
+        info = None
+        for _imp_attempt in range(2):
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    if smart_select and plat == "youtube" and not audio_only:
+                        info = ydl.extract_info(url, download=False)
+                        plan = select_youtube_format_plan(info, max_size_bytes=max_size_bytes)
+                        p_mode = plan.get("mode")
+                        if p_mode == "live":
+                            raise Exception("live_stream: это прямой эфир")
+                        elif p_mode == "audio":
+                            audio_only = True
+                            chosen_fmt = plan["format_spec"]
+                            ydl.params['format'] = chosen_fmt
+                            ydl.params.pop('merge_output_format', None)
+                            ydl.params.pop('postprocessor_args', None)
+                            ydl.format_selector = ydl.build_format_selector(chosen_fmt)
+                            if progress_callback and event_loop:
+                                dur_str = _fmt_duration_short(plan.get("duration", 0))
+                                asyncio.run_coroutine_threadsafe(
+                                    progress_callback(0, 0, 0, 0, phase=f"🎧 Ролик длинный ({dur_str}) > 50 МБ — сразу качаю звук..."),
+                                    event_loop,
+                                )
+                        elif p_mode == "video":
+                            chosen_fmt = plan["format_spec"]
+                            low_quality_from_plan = bool(plan.get("low_quality"))
+                            ydl.params['format'] = chosen_fmt
+                            ydl.format_selector = ydl.build_format_selector(chosen_fmt)
+                            if progress_callback and event_loop:
+                                est_mb = (plan.get("est_bytes") or 0) / 1048576.0
+                                msg_p = (
+                                    f"🎬 Выбрано {plan['height']}p (~{est_mb:.1f} МБ), скачиваю..."
+                                    if est_mb > 0
+                                    else f"🎬 Выбрано {plan['height']}p, скачиваю..."
+                                )
+                                asyncio.run_coroutine_threadsafe(
+                                    progress_callback(0, 0, 0, 0, phase=msg_p),
+                                    event_loop,
+                                )
+                        info = ydl.process_ie_result(info, download=True)
+                    else:
+                        info = ydl.extract_info(url, download=True)
+                break
+            except Exception as imp_err:
+                if _imp_attempt == 0 and 'impersonate' in ydl_opts and is_impersonate_unavailable_error(imp_err):
+                    disable_ytdlp_impersonate()
+                    ydl_opts.pop('impersonate', None)
+                    continue
+                raise
 
         # Ищем именно итоговый файл текущей попытки (для видео — только склеенный, не .f140.m4a).
         allowed_exts = ("m4a", "mp3", "opus", "aac", "mp4", "webm") if audio_only else ("mp4", "mkv", "webm")

@@ -333,7 +333,8 @@ class FastContentLengthSession(AiohttpSession):
         form, opened_files, has_files = self._build_content_length_form(bot, method)
         eff_timeout = float(self.timeout if timeout is None else timeout)
         if has_files:
-            req_timeout = aiohttp.ClientTimeout(total=eff_timeout, sock_connect=6.0, sock_read=20.0)
+            read_to = 12.0 if eff_timeout <= 25.0 else 20.0
+            req_timeout = aiohttp.ClientTimeout(total=eff_timeout, sock_connect=6.0, sock_read=read_to)
         else:
             req_timeout = aiohttp.ClientTimeout(total=eff_timeout, sock_connect=8.0)
 
@@ -493,7 +494,11 @@ async def get_user_inline_caption_fast(user_id: int) -> bool:
     if cap_mem is not None:
         return cap_mem
     try:
-        return bool(await asyncio.wait_for(db.run_db(get_user_inline_caption, user_id), timeout=0.30))
+        cap_val, _ = await asyncio.wait_for(
+            db.run_db(db.get_user_settings_pair, user_id, DB_PATH),
+            timeout=2.0,
+        )
+        return bool(cap_val)
     except Exception:
         return True
 
@@ -507,21 +512,29 @@ async def get_user_save_to_pm_fast(user_id: int) -> bool:
     if pm_mem is not None:
         return pm_mem
     try:
-        return bool(await asyncio.wait_for(db.run_db(get_user_save_to_pm, user_id), timeout=0.30))
+        _, pm_val = await asyncio.wait_for(
+            db.run_db(db.get_user_settings_pair, user_id, DB_PATH),
+            timeout=2.0,
+        )
+        return bool(pm_val)
     except Exception:
         return False
 
 
 def can_try_render_stream_upload(file_size: int, is_photo: bool = False, is_audio: bool = False) -> bool:
     """
-    Для видео 3..19 МБ на Render Telegram часто быстрее забирает файл сам с /stream/ (через Cloudflare CDN)
-    с точным Content-Length, чем ждать прямую выгрузку Орегон → Амстердам.
+    На Render Telegram быстрее забирает файлы сам с /stream/ (через Cloudflare CDN)
+    с точным Content-Length, чем ждать прямую multipart-выгрузку Орегон → Амстердам.
+    Видео: 16 КБ .. 19 МБ, фото: 16 КБ .. 4.5 МБ.
     """
-    if is_photo or is_audio:
+    if is_audio:
         return False
     if not IS_ON_RENDER or not str(RENDER_EXTERNAL_URL or "").startswith("https://"):
         return False
-    return 3 * 1024 * 1024 < int(file_size or 0) <= 19 * 1024 * 1024
+    sz = int(file_size or 0)
+    if is_photo:
+        return 16 * 1024 < sz <= 4_500_000
+    return 16 * 1024 < sz <= 19 * 1024 * 1024
 
 
 def register_ephemeral_stream_url(file_path: str, ext: str = "mp4"):
@@ -655,17 +668,48 @@ async def upload_media_to_telegram(
                     if trace:
                         trace.step("upload_audio_ok", f"size={f_sz}")
             elif is_photo:
-                sent = await bot.send_photo(
-                    chat_id=chat_id,
-                    photo=make_upload_input(file_path, f_sz),
-                    caption=use_caption,
-                    parse_mode=parse_mode,
-                    disable_notification=True,
-                    request_timeout=up_timeout,
-                )
+                if can_try_render_stream_upload(f_sz, is_photo=True, is_audio=False):
+                    tmp_tok, stream_u = register_ephemeral_stream_url(file_path, "jpg")
+                    if trace:
+                        trace.step("upload_stream_try", f"size={f_sz}")
+                    try:
+                        s_sent = await bot.send_photo(
+                            chat_id=chat_id,
+                            photo=stream_u,
+                            caption=use_caption,
+                            parse_mode=parse_mode,
+                            disable_notification=True,
+                            request_timeout=14,
+                        )
+                        if s_sent and s_sent.photo:
+                            sent = s_sent
+                            used_via = "render_stream"
+                            if trace:
+                                trace.step("upload_stream_ok", f"size={f_sz}")
+                        else:
+                            if s_sent and getattr(s_sent, "message_id", None) and chat_id > 0:
+                                await _delete_message_reliably(chat_id, s_sent.message_id, max_attempts=2)
+                            if trace:
+                                trace.step("upload_stream_fallback", "empty_photo")
+                    except Exception as st_err:
+                        if trace:
+                            trace.step("upload_stream_fallback", str(st_err)[:60])
+                        logging.info(f"Render /stream/ photo upload fallback to file ({st_err})")
+                    finally:
+                        release_ephemeral_stream_token(tmp_tok)
+
+                if sent is None:
+                    sent = await bot.send_photo(
+                        chat_id=chat_id,
+                        photo=make_upload_input(file_path, f_sz),
+                        caption=use_caption,
+                        parse_mode=parse_mode,
+                        disable_notification=True,
+                        request_timeout=up_timeout,
+                    )
                 if sent and sent.photo:
                     f_id = sent.photo[-1].file_id
-                    if trace:
+                    if trace and used_via == "file":
                         trace.step("upload_photo_ok", f"size={f_sz}")
             else:
                 if can_try_telegram_direct_url(direct_url, (platform or "").lower(), f_sz):

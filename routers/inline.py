@@ -196,13 +196,7 @@ async def inline_query_handler(inline_query: InlineQuery):
         logging.info(f"Bypassing cache for potential album: {clean_url}")
         cached = None
     if cached and cached.get("file_id"):
-        if db.is_postgres(a.DB_PATH):
-            try:
-                caption_enabled = await asyncio.wait_for(db.run_db(a.get_user_inline_caption, user_id), timeout=0.35)
-            except asyncio.TimeoutError:
-                caption_enabled = True
-        else:
-            caption_enabled = a.get_user_inline_caption(user_id)
+        caption_enabled = await a.get_user_inline_caption_fast(user_id)
         m_type = cached.get("media_type", "video")
         logging.info(f"⚡ [INLINE] Cache hit ({m_type}) for {clean_url}")
         cap = make_inline_caption(
@@ -245,6 +239,10 @@ async def inline_query_handler(inline_query: InlineQuery):
     token, persisted = db.create_dl_token_fast(clean_url, db_path=a.DB_PATH)
     if not persisted:
         a.track_background_task(db.run_db(db.persist_dl_token, token, clean_url, None, a.DB_PATH))
+    if user_id and db.is_postgres(a.DB_PATH):
+        cap_m, pm_m = db._get_user_settings_mem(user_id, db_path=a.DB_PATH)
+        if cap_m is None or pm_m is None:
+            a.track_background_task(db.run_db(db.get_user_settings_pair, user_id, a.DB_PATH))
     fresh_id = f"art_v4_{token}_{uuid.uuid4().hex[:6]}"
     loading_kb = InlineKeyboardMarkup(
         inline_keyboard=[[InlineKeyboardButton(text=f"⏳ Загрузка {p_noun}...", callback_data=f"get_vid:{token}")]]
